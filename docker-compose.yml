@@ -1,0 +1,10 @@
+services:
+  opspilot:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - opspilot-data:/data
+    restart: unless-stopped
+volumes:
+  opspilot-data:

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="420" font-family="system-ui,sans-serif">
+<rect width="960" height="420" fill="#0f2340"/>
+<text x="480" y="48" fill="#ffffff" font-size="28" font-weight="bold" text-anchor="middle">OpsPilot Architecture</text>
+<g font-size="17" text-anchor="middle">
+<rect x="60" y="90" width="240" height="70" rx="12" fill="#0e7490"/><text x="180" y="120" fill="#fff">Browser UI</text><text x="180" y="145" fill="#cffafe" font-size="14">vanilla HTML / CSS / JS</text>
+<rect x="360" y="90" width="240" height="70" rx="12" fill="#155e75"/><text x="480" y="120" fill="#fff">REST JSON API</text><text x="480" y="145" fill="#cffafe" font-size="14">app.py · http.server · sessions</text>
+<rect x="660" y="90" width="240" height="70" rx="12" fill="#164e63"/><text x="780" y="120" fill="#fff">SQLite</text><text x="780" y="145" fill="#cffafe" font-size="14">single source of truth</text>
+<path d="M300 125h60M600 125h60" stroke="#7dd3fc" stroke-width="3" marker-end="url(#a)"/>
+<defs><marker id="a" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0 0L7 3L0 6z" fill="#7dd3fc"/></marker></defs>
+<g fill="#1e3a5f" stroke="#2b4a73">
+<rect x="60" y="210" width="150" height="64" rx="10"/><rect x="230" y="210" width="150" height="64" rx="10"/>
+<rect x="400" y="210" width="150" height="64" rx="10"/><rect x="570" y="210" width="150" height="64" rx="10"/>
+<rect x="740" y="210" width="160" height="64" rx="10"/></g>
+<g fill="#e2e8f0" font-size="15">
+<text x="135" y="238">Invoicing</text><text x="135" y="260" fill="#94a3b8">&amp; receivables</text>
+<text x="305" y="238">CSV import</text><text x="305" y="260" fill="#94a3b8">spreadsheet exit</text>
+<text x="475" y="238">CRM</text><text x="475" y="260" fill="#94a3b8">lead follow-up</text>
+<text x="645" y="238">Inventory</text><text x="645" y="260" fill="#94a3b8">reorder &amp; POs</text>
+<text x="820" y="238">Automation</text><text x="820" y="260" fill="#94a3b8">rules + dashboard</text></g>
+<text x="480" y="335" fill="#94a3b8" font-size="15">services.py — business logic · db.py — schema &amp; seed · tests/ — unittest suite</text>
+<text x="480" y="375" fill="#7dd3fc" font-size="16">Zero external dependencies · runs anywhere with Python 3</text>
+</g></svg>
