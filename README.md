@@ -7,6 +7,10 @@ Built by **Muhammad Shahzeb Malik** (Dubai, UAE) — Claris FileMaker, ERP, CRM 
 AI workflow automation developer with 5+ years building business systems for clients
 in the UAE and Europe.
 
+
+🌐 **Live 3D demo website:** https://muse.ai/s/opspilot-website-xxg75xa0qxv3xs1/40rCeM5si6xBD5iO3ueHgGAT3lRwvd3_arB7J6F97Uw
+🛒 **Starter Pack ($49) / Done-For-You Setup:** https://mshahzebmalik.gumroad.com/l/opspilot-starter-pack
+
 ![Architecture](architecture.svg)
 
 ---
