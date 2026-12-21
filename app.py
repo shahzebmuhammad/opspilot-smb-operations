@@ -10,8 +10,11 @@ problem research, feature map, and REST API documentation.
 import json
 import os
 import secrets
+import sqlite3
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse
 
 import db
 import services
@@ -19,13 +22,44 @@ import services
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATIC = os.path.join(BASE, "static")
 PORT = int(os.environ.get("PORT", "8000"))
+# Local-only by default; the Dockerfile sets HOST=0.0.0.0 so the container is reachable.
+HOST = os.environ.get("HOST", "127.0.0.1")
+SESSION_HOURS = int(os.environ.get("OPSPILOT_SESSION_HOURS", "12"))
+SECURE_COOKIE = os.environ.get("OPSPILOT_SECURE_COOKIE") == "1"  # set behind HTTPS
+MAX_BODY = 2 * 1024 * 1024
+LOGIN_MAX_FAILURES, LOGIN_WINDOW_SECONDS = 8, 300
+_failures = {}                      # client ip -> [timestamps of recent failed logins]
+_failures_lock = threading.Lock()
+
+CSP = ("default-src 'self'; script-src 'self'; "
+       "style-src 'self' https://fonts.googleapis.com; "
+       "font-src https://fonts.gstatic.com; img-src 'self' data:; "
+       "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+
+
+def _login_blocked(ip):
+    now = time.time()
+    with _failures_lock:
+        recent = [t for t in _failures.get(ip, []) if now - t < LOGIN_WINDOW_SECONDS]
+        _failures[ip] = recent
+        return len(recent) >= LOGIN_MAX_FAILURES
+
+
+def _login_failed(ip):
+    with _failures_lock:
+        _failures.setdefault(ip, []).append(time.time())
+
+
+def _login_ok(ip):
+    with _failures_lock:
+        _failures.pop(ip, None)
 
 MIME = {".html": "text/html; charset=utf-8", ".css": "text/css",
         ".js": "application/javascript", ".svg": "image/svg+xml"}
 
 
 class Handler(BaseHTTPRequestHandler):
-    conn = None  # set in main(); one connection guarded by ThreadingHTTPServer + WAL-less sqlite is fine for demo scale, but we open per-request below
+    # A fresh SQLite connection is opened per request (see _db) and closed in `finally`.
 
     def log_message(self, fmt, *args):  # quieter logs
         pass
@@ -42,36 +76,71 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self._security_headers(static=content_type.startswith(("text/html", "text/css",
+                                                               "application/javascript",
+                                                               "image/svg")))
         self.end_headers()
         self.wfile.write(body)
 
-    def _body_json(self):
+    def _security_headers(self, static=False):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Cache-Control", "no-cache" if static else "no-store")
+
+    def _read_body(self):
         length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length else b"{}"
+        if length > MAX_BODY:
+            raise ValueError("request body too large")
+        return self.rfile.read(length) if length else b""
+
+    def _body_json(self):
+        raw = self._read_body()
         try:
-            return json.loads(raw or b"{}")
+            data = json.loads(raw or b"{}")
         except json.JSONDecodeError:
-            return {}
+            raise ValueError("request body is not valid JSON")
+        if not isinstance(data, dict):
+            raise ValueError("request body must be a JSON object")
+        return data
 
     def _body_text(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        return self.rfile.read(length).decode("utf-8", "replace") if length else ""
+        return self._read_body().decode("utf-8", "replace")
+
+    def _client_ip(self):
+        return self.client_address[0]
+
+    def _token(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            part = part.strip()
+            if part.startswith("session="):
+                return part[len("session="):]
+        auth = self.headers.get("Authorization") or ""
+        return auth[7:] if auth.startswith("Bearer ") else None
+
+    def _fail(self, exc):
+        """Map exceptions to JSON errors so a bad request never drops the connection."""
+        if isinstance(exc, KeyError):
+            return self._send(400, {"error": f"missing field: {exc.args[0]}"})
+        if isinstance(exc, (ValueError, TypeError)):
+            return self._send(400, {"error": str(exc)})
+        if isinstance(exc, sqlite3.IntegrityError):
+            msg = ("a record with that value already exists" if "UNIQUE" in str(exc)
+                   else "invalid reference to a record that does not exist")
+            return self._send(409, {"error": msg})
+        self.log_error("unhandled error: %r", exc)
+        return self._send(500, {"error": "internal server error"})
 
     def _current_user(self, conn):
-        cookie = self.headers.get("Cookie") or ""
-        token = None
-        for part in cookie.split(";"):
-            if part.strip().startswith("session="):
-                token = part.strip().split("=", 1)[1]
-        if not token:
-            auth = self.headers.get("Authorization") or ""
-            if auth.startswith("Bearer "):
-                token = auth[7:]
+        token = self._token()
         if not token:
             return None
         row = conn.execute(
             """SELECT u.id,u.username,u.role,u.display_name FROM sessions s
-               JOIN users u ON u.id=s.user_id WHERE s.token=?""", (token,)
+               JOIN users u ON u.id=s.user_id
+               WHERE s.token=? AND s.created_at > datetime('now', ?)""",
+            (token, f"-{SESSION_HOURS} hours"),
         ).fetchone()
         return dict(row) if row else None
 
@@ -130,14 +199,14 @@ class Handler(BaseHTTPRequestHandler):
                 kind = path[len("/api/export/"):-4]
                 return self._send(200, services.export_csv(conn, kind), "text/csv")
             return self._send(404, {"error": "not found"})
-        except ValueError as exc:
-            return self._send(400, {"error": str(exc)})
+        except Exception as exc:
+            return self._fail(exc)
         finally:
             conn.close()
 
     def _static(self, name):
         safe = os.path.normpath(os.path.join(STATIC, name))
-        if not safe.startswith(STATIC) or not os.path.isfile(safe):
+        if not safe.startswith(STATIC + os.sep) or not os.path.isfile(safe):
             return self._send(404, {"error": "not found"})
         ext = os.path.splitext(safe)[1]
         with open(safe, "rb") as fh:
@@ -149,11 +218,18 @@ class Handler(BaseHTTPRequestHandler):
         conn = self._db()
         try:
             if path == "/api/login":
+                ip = self._client_ip()
+                if _login_blocked(ip):
+                    return self._send(429, {"error": "too many failed attempts, try again in a few minutes"})
                 data = self._body_json()
-                user = services.authenticate(conn, data.get("username", ""),
-                                             data.get("password", ""))
+                user = services.authenticate(conn, str(data.get("username", "")),
+                                             str(data.get("password", "")))
                 if not user:
+                    _login_failed(ip)
                     return self._send(401, {"error": "invalid username or password"})
+                _login_ok(ip)
+                conn.execute("DELETE FROM sessions WHERE created_at <= datetime('now', ?)",
+                             (f"-{SESSION_HOURS} hours",))
                 token = secrets.token_urlsafe(32)
                 conn.execute("INSERT INTO sessions(token,user_id) VALUES(?,?)",
                              (token, user["id"]))
@@ -161,19 +237,30 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.dumps({"user": {k: user[k] for k in
                                             ("id", "username", "role", "display_name")},
                                    "token": token}).encode()
+                cookie = (f"session={token}; Path=/; HttpOnly; SameSite=Lax; "
+                          f"Max-Age={SESSION_HOURS * 3600}" + ("; Secure" if SECURE_COOKIE else ""))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Set-Cookie", f"session={token}; Path=/; HttpOnly")
+                self.send_header("Set-Cookie", cookie)
                 self.send_header("Content-Length", str(len(body)))
+                self._security_headers()
                 self.end_headers()
                 self.wfile.write(body)
                 return
             if path == "/api/logout":
-                user = self._current_user(conn)
-                if user:
-                    conn.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))
+                token = self._token()
+                if token:  # end only THIS session, not the user's other devices
+                    conn.execute("DELETE FROM sessions WHERE token=?", (token,))
                     conn.commit()
-                return self._send(200, {"ok": True})
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Set-Cookie", "session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+                self.send_header("Content-Length", str(len(body)))
+                self._security_headers()
+                self.end_headers()
+                self.wfile.write(body)
+                return
 
             user = self._require_user(conn)
             if not user:
@@ -181,13 +268,16 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/customers":
                 data = self._body_json()
-                if not data.get("name"):
+                if not str(data.get("name", "")).strip():
                     return self._send(400, {"error": "name is required"})
+                email = data.get("email")
+                if email and not services.EMAIL_RE.match(str(email)):
+                    return self._send(400, {"error": f"invalid email: {email}"})
                 cur = conn.execute(
                     "INSERT INTO customers(name,email,phone,city,payment_terms_days) "
                     "VALUES(?,?,?,?,?)",
-                    (data["name"], data.get("email"), data.get("phone"),
-                     data.get("city"), int(data.get("payment_terms_days", 30))))
+                    (str(data["name"]).strip(), email or None, data.get("phone"),
+                     data.get("city"), max(0, int(data.get("payment_terms_days") or 30))))
                 conn.commit()
                 return self._send(201, {"id": cur.lastrowid})
 
@@ -225,6 +315,11 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/products":
                 data = self._body_json()
+                if not str(data["sku"]).strip() or not str(data["name"]).strip():
+                    return self._send(400, {"error": "sku and name are required"})
+                for f in ("unit_cost", "unit_price", "stock_qty", "reorder_point", "reorder_qty"):
+                    if float(data.get(f) or 0) < 0:
+                        return self._send(400, {"error": f"{f} cannot be negative"})
                 cur = conn.execute(
                     """INSERT INTO products(sku,name,category,unit_cost,unit_price,
                        stock_qty,reorder_point,reorder_qty,supplier_id)
@@ -278,8 +373,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, services.import_csv(conn, kind, self._body_text()))
 
             return self._send(404, {"error": "not found"})
-        except (ValueError, KeyError) as exc:
-            return self._send(400, {"error": str(exc)})
+        except Exception as exc:
+            conn.rollback()
+            return self._fail(exc)
         finally:
             conn.close()
 
@@ -287,8 +383,11 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     conn = db.init_db()
     conn.close()
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-    print(f"OpsPilot running at http://localhost:{PORT}  (demo login: admin / admin123)")
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print(f"OpsPilot running at http://localhost:{PORT}  (listening on {HOST})")
+    if "OPSPILOT_ADMIN_PASSWORD" not in os.environ:
+        print("  demo login: admin / admin123, staff / staff123 -- set OPSPILOT_ADMIN_PASSWORD "
+              "and OPSPILOT_STAFF_PASSWORD before the first run for any real deployment")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -65,6 +65,21 @@ docker compose up --build
 # open http://localhost:8000
 ```
 
+### Configuration
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `PORT` | `8000` | Port to listen on |
+| `HOST` | `127.0.0.1` | Interface to bind (`0.0.0.0` in Docker) |
+| `OPSPILOT_DB` | `./opspilot.db` | SQLite file location |
+| `OPSPILOT_ADMIN_PASSWORD` / `OPSPILOT_STAFF_PASSWORD` | `admin123` / `staff123` | Seeded passwords — **set these before the first run on any real deployment** |
+| `OPSPILOT_SESSION_HOURS` | `12` | Session lifetime |
+| `OPSPILOT_SECURE_COOKIE` | off | Set to `1` when served over HTTPS |
+
+Security: PBKDF2-SHA256 (600k iterations, legacy hashes upgrade on login), expiring
+`HttpOnly; SameSite=Lax` sessions, login rate limiting, a strict Content-Security-Policy,
+and HTML-escaped rendering throughout the UI.
+
 ## Try the automation
 
 1. Sign in as `admin`.
@@ -110,7 +125,7 @@ services.py   Business logic: invoicing/aging, CSV import, CRM,
               inventory, dashboard, automation rules engine
 db.py         SQLite schema, password hashing, demo seed data
 static/       Vanilla HTML/CSS/JS frontend (no build step)
-tests/        unittest suite (15 tests)
+tests/        unittest suite (30 tests: services + real HTTP server)
 ```
 
 Deliberately dependency-free: it runs anywhere Python runs, deploys as a single

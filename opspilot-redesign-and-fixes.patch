@@ -1,0 +1,1898 @@
+diff --git a/.gitignore b/.gitignore
+index d01649a..fd2ec6b 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -3,3 +3,5 @@ __pycache__/
+ *.db
+ .venv/
+ .env
++*.db-wal
++*.db-shm
+diff --git a/Dockerfile b/Dockerfile
+index ee2e19a..7723149 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -1,7 +1,7 @@
+ FROM python:3.12-slim
+ WORKDIR /app
+ COPY . .
+-ENV PORT=8000 OPSPILOT_DB=/data/opspilot.db
++ENV HOST=0.0.0.0 PORT=8000 OPSPILOT_DB=/data/opspilot.db
+ RUN mkdir -p /data
+ EXPOSE 8000
+ CMD ["python3", "app.py"]
+diff --git a/README.md b/README.md
+index 19c0a8d..0f7181a 100644
+--- a/README.md
++++ b/README.md
+@@ -65,6 +65,21 @@ docker compose up --build
+ # open http://localhost:8000
+ ```
+ 
++### Configuration
++
++| Variable | Default | Purpose |
++|----------|---------|---------|
++| `PORT` | `8000` | Port to listen on |
++| `HOST` | `127.0.0.1` | Interface to bind (`0.0.0.0` in Docker) |
++| `OPSPILOT_DB` | `./opspilot.db` | SQLite file location |
++| `OPSPILOT_ADMIN_PASSWORD` / `OPSPILOT_STAFF_PASSWORD` | `admin123` / `staff123` | Seeded passwords — **set these before the first run on any real deployment** |
++| `OPSPILOT_SESSION_HOURS` | `12` | Session lifetime |
++| `OPSPILOT_SECURE_COOKIE` | off | Set to `1` when served over HTTPS |
++
++Security: PBKDF2-SHA256 (600k iterations, legacy hashes upgrade on login), expiring
++`HttpOnly; SameSite=Lax` sessions, login rate limiting, a strict Content-Security-Policy,
++and HTML-escaped rendering throughout the UI.
++
+ ## Try the automation
+ 
+ 1. Sign in as `admin`.
+@@ -110,7 +125,7 @@ services.py   Business logic: invoicing/aging, CSV import, CRM,
+               inventory, dashboard, automation rules engine
+ db.py         SQLite schema, password hashing, demo seed data
+ static/       Vanilla HTML/CSS/JS frontend (no build step)
+-tests/        unittest suite (15 tests)
++tests/        unittest suite (30 tests: services + real HTTP server)
+ ```
+ 
+ Deliberately dependency-free: it runs anywhere Python runs, deploys as a single
+diff --git a/app.py b/app.py
+index 582526c..82e8f7f 100644
+--- a/app.py
++++ b/app.py
+@@ -10,8 +10,11 @@ problem research, feature map, and REST API documentation.
+ import json
+ import os
+ import secrets
++import sqlite3
++import threading
++import time
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+-from urllib.parse import urlparse, parse_qs
++from urllib.parse import urlparse
+ 
+ import db
+ import services
+@@ -19,13 +22,44 @@ import services
+ BASE = os.path.dirname(os.path.abspath(__file__))
+ STATIC = os.path.join(BASE, "static")
+ PORT = int(os.environ.get("PORT", "8000"))
++# Local-only by default; the Dockerfile sets HOST=0.0.0.0 so the container is reachable.
++HOST = os.environ.get("HOST", "127.0.0.1")
++SESSION_HOURS = int(os.environ.get("OPSPILOT_SESSION_HOURS", "12"))
++SECURE_COOKIE = os.environ.get("OPSPILOT_SECURE_COOKIE") == "1"  # set behind HTTPS
++MAX_BODY = 2 * 1024 * 1024
++LOGIN_MAX_FAILURES, LOGIN_WINDOW_SECONDS = 8, 300
++_failures = {}                      # client ip -> [timestamps of recent failed logins]
++_failures_lock = threading.Lock()
++
++CSP = ("default-src 'self'; script-src 'self'; "
++       "style-src 'self' https://fonts.googleapis.com; "
++       "font-src https://fonts.gstatic.com; img-src 'self' data:; "
++       "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
++
++
++def _login_blocked(ip):
++    now = time.time()
++    with _failures_lock:
++        recent = [t for t in _failures.get(ip, []) if now - t < LOGIN_WINDOW_SECONDS]
++        _failures[ip] = recent
++        return len(recent) >= LOGIN_MAX_FAILURES
++
++
++def _login_failed(ip):
++    with _failures_lock:
++        _failures.setdefault(ip, []).append(time.time())
++
++
++def _login_ok(ip):
++    with _failures_lock:
++        _failures.pop(ip, None)
+ 
+ MIME = {".html": "text/html; charset=utf-8", ".css": "text/css",
+         ".js": "application/javascript", ".svg": "image/svg+xml"}
+ 
+ 
+ class Handler(BaseHTTPRequestHandler):
+-    conn = None  # set in main(); one connection guarded by ThreadingHTTPServer + WAL-less sqlite is fine for demo scale, but we open per-request below
++    # A fresh SQLite connection is opened per request (see _db) and closed in `finally`.
+ 
+     def log_message(self, fmt, *args):  # quieter logs
+         pass
+@@ -42,36 +76,71 @@ class Handler(BaseHTTPRequestHandler):
+         self.send_response(code)
+         self.send_header("Content-Type", content_type)
+         self.send_header("Content-Length", str(len(body)))
++        self._security_headers(static=content_type.startswith(("text/html", "text/css",
++                                                               "application/javascript",
++                                                               "image/svg")))
+         self.end_headers()
+         self.wfile.write(body)
+ 
+-    def _body_json(self):
++    def _security_headers(self, static=False):
++        self.send_header("X-Content-Type-Options", "nosniff")
++        self.send_header("X-Frame-Options", "DENY")
++        self.send_header("Referrer-Policy", "same-origin")
++        self.send_header("Content-Security-Policy", CSP)
++        self.send_header("Cache-Control", "no-cache" if static else "no-store")
++
++    def _read_body(self):
+         length = int(self.headers.get("Content-Length") or 0)
+-        raw = self.rfile.read(length) if length else b"{}"
++        if length > MAX_BODY:
++            raise ValueError("request body too large")
++        return self.rfile.read(length) if length else b""
++
++    def _body_json(self):
++        raw = self._read_body()
+         try:
+-            return json.loads(raw or b"{}")
++            data = json.loads(raw or b"{}")
+         except json.JSONDecodeError:
+-            return {}
++            raise ValueError("request body is not valid JSON")
++        if not isinstance(data, dict):
++            raise ValueError("request body must be a JSON object")
++        return data
+ 
+     def _body_text(self):
+-        length = int(self.headers.get("Content-Length") or 0)
+-        return self.rfile.read(length).decode("utf-8", "replace") if length else ""
++        return self._read_body().decode("utf-8", "replace")
++
++    def _client_ip(self):
++        return self.client_address[0]
++
++    def _token(self):
++        for part in (self.headers.get("Cookie") or "").split(";"):
++            part = part.strip()
++            if part.startswith("session="):
++                return part[len("session="):]
++        auth = self.headers.get("Authorization") or ""
++        return auth[7:] if auth.startswith("Bearer ") else None
++
++    def _fail(self, exc):
++        """Map exceptions to JSON errors so a bad request never drops the connection."""
++        if isinstance(exc, KeyError):
++            return self._send(400, {"error": f"missing field: {exc.args[0]}"})
++        if isinstance(exc, (ValueError, TypeError)):
++            return self._send(400, {"error": str(exc)})
++        if isinstance(exc, sqlite3.IntegrityError):
++            msg = ("a record with that value already exists" if "UNIQUE" in str(exc)
++                   else "invalid reference to a record that does not exist")
++            return self._send(409, {"error": msg})
++        self.log_error("unhandled error: %r", exc)
++        return self._send(500, {"error": "internal server error"})
+ 
+     def _current_user(self, conn):
+-        cookie = self.headers.get("Cookie") or ""
+-        token = None
+-        for part in cookie.split(";"):
+-            if part.strip().startswith("session="):
+-                token = part.strip().split("=", 1)[1]
+-        if not token:
+-            auth = self.headers.get("Authorization") or ""
+-            if auth.startswith("Bearer "):
+-                token = auth[7:]
++        token = self._token()
+         if not token:
+             return None
+         row = conn.execute(
+             """SELECT u.id,u.username,u.role,u.display_name FROM sessions s
+-               JOIN users u ON u.id=s.user_id WHERE s.token=?""", (token,)
++               JOIN users u ON u.id=s.user_id
++               WHERE s.token=? AND s.created_at > datetime('now', ?)""",
++            (token, f"-{SESSION_HOURS} hours"),
+         ).fetchone()
+         return dict(row) if row else None
+ 
+@@ -130,14 +199,14 @@ class Handler(BaseHTTPRequestHandler):
+                 kind = path[len("/api/export/"):-4]
+                 return self._send(200, services.export_csv(conn, kind), "text/csv")
+             return self._send(404, {"error": "not found"})
+-        except ValueError as exc:
+-            return self._send(400, {"error": str(exc)})
++        except Exception as exc:
++            return self._fail(exc)
+         finally:
+             conn.close()
+ 
+     def _static(self, name):
+         safe = os.path.normpath(os.path.join(STATIC, name))
+-        if not safe.startswith(STATIC) or not os.path.isfile(safe):
++        if not safe.startswith(STATIC + os.sep) or not os.path.isfile(safe):
+             return self._send(404, {"error": "not found"})
+         ext = os.path.splitext(safe)[1]
+         with open(safe, "rb") as fh:
+@@ -149,11 +218,18 @@ class Handler(BaseHTTPRequestHandler):
+         conn = self._db()
+         try:
+             if path == "/api/login":
++                ip = self._client_ip()
++                if _login_blocked(ip):
++                    return self._send(429, {"error": "too many failed attempts, try again in a few minutes"})
+                 data = self._body_json()
+-                user = services.authenticate(conn, data.get("username", ""),
+-                                             data.get("password", ""))
++                user = services.authenticate(conn, str(data.get("username", "")),
++                                             str(data.get("password", "")))
+                 if not user:
++                    _login_failed(ip)
+                     return self._send(401, {"error": "invalid username or password"})
++                _login_ok(ip)
++                conn.execute("DELETE FROM sessions WHERE created_at <= datetime('now', ?)",
++                             (f"-{SESSION_HOURS} hours",))
+                 token = secrets.token_urlsafe(32)
+                 conn.execute("INSERT INTO sessions(token,user_id) VALUES(?,?)",
+                              (token, user["id"]))
+@@ -161,19 +237,30 @@ class Handler(BaseHTTPRequestHandler):
+                 body = json.dumps({"user": {k: user[k] for k in
+                                             ("id", "username", "role", "display_name")},
+                                    "token": token}).encode()
++                cookie = (f"session={token}; Path=/; HttpOnly; SameSite=Lax; "
++                          f"Max-Age={SESSION_HOURS * 3600}" + ("; Secure" if SECURE_COOKIE else ""))
+                 self.send_response(200)
+                 self.send_header("Content-Type", "application/json")
+-                self.send_header("Set-Cookie", f"session={token}; Path=/; HttpOnly")
++                self.send_header("Set-Cookie", cookie)
+                 self.send_header("Content-Length", str(len(body)))
++                self._security_headers()
+                 self.end_headers()
+                 self.wfile.write(body)
+                 return
+             if path == "/api/logout":
+-                user = self._current_user(conn)
+-                if user:
+-                    conn.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))
++                token = self._token()
++                if token:  # end only THIS session, not the user's other devices
++                    conn.execute("DELETE FROM sessions WHERE token=?", (token,))
+                     conn.commit()
+-                return self._send(200, {"ok": True})
++                body = b'{"ok": true}'
++                self.send_response(200)
++                self.send_header("Content-Type", "application/json")
++                self.send_header("Set-Cookie", "session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
++                self.send_header("Content-Length", str(len(body)))
++                self._security_headers()
++                self.end_headers()
++                self.wfile.write(body)
++                return
+ 
+             user = self._require_user(conn)
+             if not user:
+@@ -181,13 +268,16 @@ class Handler(BaseHTTPRequestHandler):
+ 
+             if path == "/api/customers":
+                 data = self._body_json()
+-                if not data.get("name"):
++                if not str(data.get("name", "")).strip():
+                     return self._send(400, {"error": "name is required"})
++                email = data.get("email")
++                if email and not services.EMAIL_RE.match(str(email)):
++                    return self._send(400, {"error": f"invalid email: {email}"})
+                 cur = conn.execute(
+                     "INSERT INTO customers(name,email,phone,city,payment_terms_days) "
+                     "VALUES(?,?,?,?,?)",
+-                    (data["name"], data.get("email"), data.get("phone"),
+-                     data.get("city"), int(data.get("payment_terms_days", 30))))
++                    (str(data["name"]).strip(), email or None, data.get("phone"),
++                     data.get("city"), max(0, int(data.get("payment_terms_days") or 30))))
+                 conn.commit()
+                 return self._send(201, {"id": cur.lastrowid})
+ 
+@@ -225,6 +315,11 @@ class Handler(BaseHTTPRequestHandler):
+ 
+             if path == "/api/products":
+                 data = self._body_json()
++                if not str(data["sku"]).strip() or not str(data["name"]).strip():
++                    return self._send(400, {"error": "sku and name are required"})
++                for f in ("unit_cost", "unit_price", "stock_qty", "reorder_point", "reorder_qty"):
++                    if float(data.get(f) or 0) < 0:
++                        return self._send(400, {"error": f"{f} cannot be negative"})
+                 cur = conn.execute(
+                     """INSERT INTO products(sku,name,category,unit_cost,unit_price,
+                        stock_qty,reorder_point,reorder_qty,supplier_id)
+@@ -278,8 +373,9 @@ class Handler(BaseHTTPRequestHandler):
+                 return self._send(200, services.import_csv(conn, kind, self._body_text()))
+ 
+             return self._send(404, {"error": "not found"})
+-        except (ValueError, KeyError) as exc:
+-            return self._send(400, {"error": str(exc)})
++        except Exception as exc:
++            conn.rollback()
++            return self._fail(exc)
+         finally:
+             conn.close()
+ 
+@@ -287,8 +383,11 @@ class Handler(BaseHTTPRequestHandler):
+ def main():
+     conn = db.init_db()
+     conn.close()
+-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+-    print(f"OpsPilot running at http://localhost:{PORT}  (demo login: admin / admin123)")
++    server = ThreadingHTTPServer((HOST, PORT), Handler)
++    print(f"OpsPilot running at http://localhost:{PORT}  (listening on {HOST})")
++    if "OPSPILOT_ADMIN_PASSWORD" not in os.environ:
++        print("  demo login: admin / admin123, staff / staff123 -- set OPSPILOT_ADMIN_PASSWORD "
++              "and OPSPILOT_STAFF_PASSWORD before the first run for any real deployment")
+     try:
+         server.serve_forever()
+     except KeyboardInterrupt:
+diff --git a/db.py b/db.py
+index 79ec5d1..3a776cb 100644
+--- a/db.py
++++ b/db.py
+@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS users (
+     username TEXT UNIQUE NOT NULL,
+     password_hash TEXT NOT NULL,
+     salt TEXT NOT NULL,
++    iterations INTEGER NOT NULL DEFAULT 120000,
+     role TEXT NOT NULL DEFAULT 'staff' CHECK (role IN ('admin','staff')),
+     display_name TEXT
+ );
+@@ -130,9 +131,12 @@ CREATE TABLE IF NOT EXISTS tasks (
+     ref_type TEXT, ref_id INTEGER,
+     due_date TEXT,
+     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','done')),
+-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+-    UNIQUE(kind, ref_type, ref_id, status)
++    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+ );
++-- Only one OPEN task per (kind, ref): finished tasks must not block new ones
++-- and several finished tasks for the same reference may coexist.
++CREATE UNIQUE INDEX IF NOT EXISTS ux_tasks_open
++    ON tasks(kind, ref_type, ref_id) WHERE status='open';
+ CREATE TABLE IF NOT EXISTS automation_log (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     rule TEXT NOT NULL, action TEXT NOT NULL,
+@@ -142,26 +146,67 @@ CREATE TABLE IF NOT EXISTS automation_log (
+ 
+ 
+ def connect(path=None):
+-    conn = sqlite3.connect(path or DB_PATH)
++    conn = sqlite3.connect(path or DB_PATH, timeout=10)
+     conn.row_factory = sqlite3.Row
+     conn.execute("PRAGMA foreign_keys = ON")
+     return conn
+ 
+ 
+-def hash_password(password, salt=None):
++PBKDF2_ITERATIONS = int(os.environ.get("OPSPILOT_PBKDF2_ITERATIONS", "600000"))
++
++
++def hash_password(password, salt=None, iterations=None):
+     salt = salt or secrets.token_hex(16)
+-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 120_000)
++    iterations = iterations or PBKDF2_ITERATIONS
++    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), iterations)
+     return digest.hex(), salt
+ 
+ 
+-def verify_password(password, password_hash, salt):
+-    candidate, _ = hash_password(password, salt)
++def verify_password(password, password_hash, salt, iterations=120_000):
++    candidate, _ = hash_password(password, salt, iterations)
+     return secrets.compare_digest(candidate, password_hash)
+ 
+ 
++def _migrate(conn):
++    """Bring databases created by older versions up to the current schema."""
++    cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
++    if "iterations" not in cols:  # legacy hashes used 120k iterations
++        conn.execute("ALTER TABLE users ADD COLUMN iterations INTEGER NOT NULL DEFAULT 120000")
++    # tasks used UNIQUE(kind, ref_type, ref_id, status), which crashed when a second
++    # task for the same reference was marked done. Rebuild without it.
++    sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='tasks'").fetchone()
++    if sql and "UNIQUE(" in sql["sql"]:
++        conn.executescript("""
++            ALTER TABLE tasks RENAME TO tasks_old;
++            CREATE TABLE tasks (
++                id INTEGER PRIMARY KEY AUTOINCREMENT,
++                title TEXT NOT NULL,
++                kind TEXT NOT NULL DEFAULT 'general',
++                ref_type TEXT, ref_id INTEGER,
++                due_date TEXT,
++                status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','done')),
++                created_at TEXT NOT NULL DEFAULT (datetime('now'))
++            );
++            INSERT INTO tasks(id,title,kind,ref_type,ref_id,due_date,status,created_at)
++                SELECT id,title,kind,ref_type,ref_id,due_date,status,created_at FROM tasks_old;
++            DROP TABLE tasks_old;
++            CREATE UNIQUE INDEX IF NOT EXISTS ux_tasks_open
++                ON tasks(kind, ref_type, ref_id) WHERE status='open';
++        """)
++    conn.commit()
++
++
+ def init_db(path=None, seed=True):
+     conn = connect(path)
++    # executescript on an old DB would fail on the new index before _migrate runs
++    has_tasks = conn.execute(
++        "SELECT 1 FROM sqlite_master WHERE name='tasks'").fetchone()
++    if has_tasks:
++        _migrate(conn)
+     conn.executescript(SCHEMA)
++    _migrate(conn)
++    if (path or DB_PATH) != ":memory:":
++        conn.execute("PRAGMA journal_mode = WAL")
+     conn.commit()
+     if seed and conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"] == 0:
+         seed_demo(conn)
+@@ -174,14 +219,18 @@ def _d(offset_days):
+ 
+ def seed_demo(conn):
+     """Realistic demo data: a Dubai trading company (fictional)."""
++    # Override the well-known demo passwords for anything that is not a local demo.
+     for username, password, role, name in [
+-        ("admin", "admin123", "admin", "Muhammad Shahzeb Malik"),
+-        ("staff", "staff123", "staff", "Operations Staff"),
++        ("admin", os.environ.get("OPSPILOT_ADMIN_PASSWORD", "admin123"), "admin",
++         "Muhammad Shahzeb Malik"),
++        ("staff", os.environ.get("OPSPILOT_STAFF_PASSWORD", "staff123"), "staff",
++         "Operations Staff"),
+     ]:
+         pw_hash, salt = hash_password(password)
+         conn.execute(
+-            "INSERT INTO users(username,password_hash,salt,role,display_name) VALUES(?,?,?,?,?)",
+-            (username, pw_hash, salt, role, name),
++            "INSERT INTO users(username,password_hash,salt,iterations,role,display_name) "
++            "VALUES(?,?,?,?,?,?)",
++            (username, pw_hash, salt, PBKDF2_ITERATIONS, role, name),
+         )
+ 
+     customers = [
+diff --git a/services.py b/services.py
+index 0869a99..54bbac6 100644
+--- a/services.py
++++ b/services.py
+@@ -27,10 +27,21 @@ def _parse_date(value):
+ 
+ # ---------------------------------------------------------------- auth
+ def authenticate(conn, username, password):
+-    from db import verify_password
++    import db
+     user = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+-    if not user or not verify_password(password, user["password_hash"], user["salt"]):
++    if not user:
++        # spend comparable time so response timing does not reveal valid usernames
++        db.hash_password(password or "")
+         return None
++    if not db.verify_password(password or "", user["password_hash"], user["salt"],
++                              user["iterations"]):
++        return None
++    if user["iterations"] < db.PBKDF2_ITERATIONS:  # upgrade legacy hash on login
++        new_hash, new_salt = db.hash_password(password)
++        conn.execute("UPDATE users SET password_hash=?, salt=?, iterations=? WHERE id=?",
++                     (new_hash, new_salt, db.PBKDF2_ITERATIONS, user["id"]))
++        conn.commit()
++        user = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
+     return dict(user)
+ 
+ 
+@@ -50,57 +61,68 @@ def invoice_paid(conn, invoice_id):
+     return round(row["t"], 2)
+ 
+ 
++def _status_for(inv_status, due_date, total, paid, as_of):
++    """Derived invoice status. Draft/cancelled invoices keep their manual status."""
++    if inv_status in ("draft", "cancelled"):
++        return inv_status
++    if total - paid <= 0.005:
++        return "paid"
++    if _parse_date(due_date) < as_of:
++        return "overdue"
++    return "partial" if paid > 0 else "sent"
++
++
+ def refresh_invoice_status(conn, invoice_id, as_of=None):
+     as_of = as_of or today()
+     inv = conn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone()
+-    if not inv or inv["status"] in ("draft", "cancelled"):
+-        return inv["status"] if inv else None
+-    balance = invoice_total(conn, invoice_id) - invoice_paid(conn, invoice_id)
+-    if balance <= 0.005:
+-        status = "paid"
+-    elif _parse_date(inv["due_date"]) < as_of:
+-        status = "overdue"
+-    elif invoice_paid(conn, invoice_id) > 0:
+-        status = "partial"
+-    else:
+-        status = "sent"
+-    conn.execute("UPDATE invoices SET status=? WHERE id=?", (status, invoice_id))
++    if not inv:
++        return None
++    status = _status_for(inv["status"], inv["due_date"], invoice_total(conn, invoice_id),
++                         invoice_paid(conn, invoice_id), as_of)
++    if status != inv["status"]:
++        conn.execute("UPDATE invoices SET status=? WHERE id=?", (status, invoice_id))
+     return status
+ 
+ 
+ def list_invoices(conn, as_of=None):
++    """All invoices with totals, balances and derived status in ONE query.
++
++    Read-only: derived statuses are persisted only when a payment is recorded,
++    so a GET request never writes to the database.
++    """
+     as_of = as_of or today()
+     result = []
+     for inv in rows(conn.execute(
+-        """SELECT i.*, c.name customer_name, c.email customer_email
++        """SELECT i.*, c.name customer_name, c.email customer_email,
++                  COALESCE((SELECT SUM(qty*unit_price) FROM invoice_items
++                            WHERE invoice_id=i.id),0) total,
++                  COALESCE((SELECT SUM(amount) FROM payments
++                            WHERE invoice_id=i.id),0) paid
+            FROM invoices i JOIN customers c ON c.id=i.customer_id
+            ORDER BY i.due_date"""
+     )):
+-        refresh_invoice_status(conn, inv["id"], as_of)
+-        inv["total"] = invoice_total(conn, inv["id"])
+-        inv["paid"] = invoice_paid(conn, inv["id"])
++        inv["total"] = round(inv["total"], 2)
++        inv["paid"] = round(inv["paid"], 2)
+         inv["balance"] = round(inv["total"] - inv["paid"], 2)
++        inv["status"] = _status_for(inv["status"], inv["due_date"], inv["total"],
++                                    inv["paid"], as_of)
+         inv["days_overdue"] = max(0, (as_of - _parse_date(inv["due_date"])).days) \
+             if inv["balance"] > 0 else 0
+-        inv["status"] = conn.execute(
+-            "SELECT status FROM invoices WHERE id=?", (inv["id"],)
+-        ).fetchone()["status"]
+         result.append(inv)
+-    conn.commit()
+     return result
+ 
+ 
+ def create_invoice(conn, customer_id, items, issue_date=None, due_date=None, notes=None):
+     issue = _parse_date(issue_date) or today()
+-    if due_date:
+-        due = _parse_date(due_date)
+-    else:
+-        cust = conn.execute(
+-            "SELECT payment_terms_days FROM customers WHERE id=?", (customer_id,)
+-        ).fetchone()
+-        if not cust:
+-            raise ValueError("customer not found")
+-        due = issue + timedelta(days=cust["payment_terms_days"])
++    cust = conn.execute(
++        "SELECT payment_terms_days FROM customers WHERE id=?", (customer_id,)
++    ).fetchone()
++    if not cust:
++        raise ValueError("customer not found")
++    if not items:
++        raise ValueError("an invoice needs at least one line item")
++    due = _parse_date(due_date) if due_date else issue + timedelta(
++        days=cust["payment_terms_days"])
+     count = conn.execute("SELECT COUNT(*) c FROM invoices").fetchone()["c"]
+     number = f"INV-{1001 + count}"
+     while conn.execute("SELECT 1 FROM invoices WHERE number=?", (number,)).fetchone():
+@@ -125,6 +147,14 @@ def create_invoice(conn, customer_id, items, issue_date=None, due_date=None, not
+ def record_payment(conn, invoice_id, amount, paid_on=None, method="bank transfer"):
+     if amount <= 0:
+         raise ValueError("payment amount must be positive")
++    inv = conn.execute("SELECT status FROM invoices WHERE id=?", (invoice_id,)).fetchone()
++    if not inv:
++        raise ValueError("invoice not found")
++    if inv["status"] == "cancelled":
++        raise ValueError("cannot record a payment on a cancelled invoice")
++    balance = invoice_total(conn, invoice_id) - invoice_paid(conn, invoice_id)
++    if amount > balance + 0.005:
++        raise ValueError(f"payment exceeds the outstanding balance ({balance:,.2f})")
+     conn.execute(
+         "INSERT INTO payments(invoice_id,amount,paid_on,method) VALUES(?,?,?,?)",
+         (invoice_id, float(amount), paid_on or today().isoformat(), method),
+@@ -146,10 +176,10 @@ def aging_bucket(days_overdue):
+     return "90+"
+ 
+ 
+-def ar_aging(conn, as_of=None):
++def ar_aging(conn, as_of=None, invoices=None):
+     buckets = {b: {"amount": 0.0, "count": 0}
+                for b in ["current", "1-30", "31-60", "61-90", "90+"]}
+-    for inv in list_invoices(conn, as_of):
++    for inv in (invoices if invoices is not None else list_invoices(conn, as_of)):
+         if inv["balance"] <= 0 or inv["status"] == "cancelled":
+             continue
+         bucket = aging_bucket(inv["days_overdue"])
+@@ -158,10 +188,10 @@ def ar_aging(conn, as_of=None):
+     return buckets
+ 
+ 
+-def cashflow_outlook(conn, as_of=None):
++def cashflow_outlook(conn, as_of=None, invoices=None):
+     as_of = as_of or today()
+     expected_7 = expected_30 = overdue_total = 0.0
+-    for inv in list_invoices(conn, as_of):
++    for inv in (invoices if invoices is not None else list_invoices(conn, as_of)):
+         if inv["balance"] <= 0:
+             continue
+         due = _parse_date(inv["due_date"])
+@@ -221,6 +251,7 @@ IMPORT_SPECS = {
+ }
+ NUMERIC_FIELDS = {"payment_terms_days", "unit_cost", "unit_price", "stock_qty",
+                   "reorder_point", "reorder_qty", "value"}
++INTEGER_FIELDS = {"payment_terms_days", "stock_qty", "reorder_point", "reorder_qty"}
+ 
+ 
+ def import_csv(conn, kind, text):
+@@ -251,10 +282,18 @@ def import_csv(conn, kind, text):
+                 value = row.get(field, "")
+                 if field in NUMERIC_FIELDS and value:
+                     try:
+-                        values[field] = float(value)
+-                    except ValueError:
+-                        problem = f"'{field}' must be a number, got '{value}'"
++                        number = float(value)
++                        if number < 0 or number != number:  # negative or NaN
++                            raise ValueError
++                        if field in INTEGER_FIELDS:
++                            if number != int(number):
++                                raise ValueError
++                            number = int(number)
++                    except (ValueError, OverflowError):
++                        kind_txt = "a whole number" if field in INTEGER_FIELDS else "a number"
++                        problem = f"'{field}' must be {kind_txt} \u2265 0, got '{value}'"
+                         break
++                    values[field] = number
+                 elif value:
+                     values[field] = value
+         if problem:
+@@ -263,8 +302,15 @@ def import_csv(conn, kind, text):
+         try:
+             cols = ", ".join(values)
+             marks = ", ".join("?" for _ in values)
+-            conn.execute(f"INSERT INTO {kind}({cols}) VALUES({marks})",
+-                         list(values.values()))
++            if kind == "leads":
++                cols += ", last_activity"
++                marks += ", date('now')"
++            cur = conn.execute(f"INSERT INTO {kind}({cols}) VALUES({marks})",
++                               list(values.values()))
++            if kind == "products" and values.get("stock_qty"):
++                conn.execute(  # keep the stock ledger consistent with opening stock
++                    "INSERT INTO stock_movements(product_id,delta,reason) VALUES(?,?,?)",
++                    (cur.lastrowid, values["stock_qty"], "opening stock (import)"))
+             imported += 1
+         except Exception as exc:  # e.g. duplicate SKU
+             errors.append({"row": lineno, "error": str(exc)})
+@@ -350,7 +396,7 @@ def list_products(conn):
+     return products
+ 
+ 
+-def adjust_stock(conn, product_id, delta, reason):
++def adjust_stock(conn, product_id, delta, reason, commit=True):
+     product = conn.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
+     if not product:
+         raise ValueError("product not found")
+@@ -360,11 +406,14 @@ def adjust_stock(conn, product_id, delta, reason):
+     conn.execute("UPDATE products SET stock_qty=? WHERE id=?", (new_qty, product_id))
+     conn.execute("INSERT INTO stock_movements(product_id,delta,reason) VALUES(?,?,?)",
+                  (product_id, int(delta), reason))
+-    conn.commit()
++    if commit:
++        conn.commit()
+     return new_qty
+ 
+ 
+ def create_purchase_order(conn, supplier_id, items, status="draft"):
++    if not items:
++        raise ValueError("a purchase order needs at least one item")
+     count = conn.execute("SELECT COUNT(*) c FROM purchase_orders").fetchone()["c"]
+     number = f"PO-{2001 + count}"
+     while conn.execute("SELECT 1 FROM purchase_orders WHERE number=?", (number,)).fetchone():
+@@ -381,6 +430,10 @@ def create_purchase_order(conn, supplier_id, items, status="draft"):
+     for item in items:
+         product = conn.execute(
+             "SELECT unit_cost FROM products WHERE id=?", (item["product_id"],)).fetchone()
++        if not product:
++            raise ValueError(f"product {item['product_id']} not found")
++        if int(item["qty"]) <= 0:
++            raise ValueError("quantity must be positive")
+         conn.execute(
+             "INSERT INTO po_items(po_id,product_id,qty,unit_cost) VALUES(?,?,?,?)",
+             (po_id, item["product_id"], int(item["qty"]),
+@@ -396,8 +449,12 @@ def receive_purchase_order(conn, po_id):
+         raise ValueError("purchase order not found")
+     if po["status"] == "received":
+         raise ValueError("purchase order already received")
++    if po["status"] == "cancelled":
++        raise ValueError("purchase order is cancelled")
+     for item in rows(conn.execute("SELECT * FROM po_items WHERE po_id=?", (po_id,))):
+-        adjust_stock(conn, item["product_id"], item["qty"], f"received {po['number']}")
++        # one transaction: either the whole PO is received or nothing is
++        adjust_stock(conn, item["product_id"], item["qty"], f"received {po['number']}",
++                     commit=False)
+     conn.execute("UPDATE purchase_orders SET status='received' WHERE id=?", (po_id,))
+     conn.commit()
+     return po["number"]
+@@ -427,8 +484,8 @@ def dashboard(conn, as_of=None):
+         "receivables_outstanding": round(sum(i["balance"] for i in invoices
+                                              if i["balance"] > 0), 2),
+         "overdue_invoices": sum(1 for i in invoices if i["status"] == "overdue"),
+-        "ar_aging": ar_aging(conn, as_of),
+-        "cashflow": cashflow_outlook(conn, as_of),
++        "ar_aging": ar_aging(conn, as_of, invoices),
++        "cashflow": cashflow_outlook(conn, as_of, invoices),
+         "pipeline": lead_stats(conn),
+         "overdue_follow_ups": sum(1 for l in leads if l["follow_up_overdue"]),
+         "low_stock_count": sum(1 for p in products if p["low_stock"]),
+diff --git a/static/app.js b/static/app.js
+index a025495..1e760e4 100644
+--- a/static/app.js
++++ b/static/app.js
+@@ -1,238 +1,381 @@
+ "use strict";
+-const $ = (s, el=document) => el.querySelector(s);
+-const fmt = n => "AED " + Number(n||0).toLocaleString(undefined,{maximumFractionDigits:2});
+-const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
++/* OpsPilot front-end. Vanilla JS, no build step.
++   Safety: every interpolated value goes through html`` which HTML-escapes it by
++   default (use raw() only for markup we built ourselves). No inline handlers or
++   inline styles are used, so the strict Content-Security-Policy holds. */
+ 
+-async function api(path, opts={}) {
+-  const res = await fetch(path, {headers:{"Content-Type":"application/json"}, ...opts});
+-  if (res.status === 401) { showLogin(); throw new Error("login required"); }
++// ---------------------------------------------------------------- helpers
++const $ = (s, el = document) => el.querySelector(s);
++const $$ = (s, el = document) => [...el.querySelectorAll(s)];
++const esc = s => String(s ?? "").replace(/[&<>"']/g, c =>
++  ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
++class Raw { constructor(s) { this.s = s; } }
++const raw = s => new Raw(s);
++const val = v => v instanceof Raw ? v.s : Array.isArray(v) ? v.map(val).join("") : esc(v);
++const html = (strs, ...vals) => new Raw(strs.reduce((o, s, i) => o + s + (i < vals.length ? val(vals[i]) : ""), ""));
++const fmt = n => "AED " + Number(n || 0).toLocaleString(undefined, {maximumFractionDigits: 2});
++const cls = s => String(s).replace(/[^a-z0-9]+/gi, "-").toLowerCase();   // safe CSS class fragment
++const badge = s => html`<span class="badge b-${cls(s)}">${s}</span>`;
++
++let me = null;
++
++async function api(path, opts = {}) {
++  const res = await fetch(path, {headers: {"Content-Type": "application/json"}, ...opts});
+   const data = await res.json().catch(() => ({}));
++  if (res.status === 401 && path !== "/api/login") { showLogin(); throw new Error("Please sign in again"); }
+   if (!res.ok) throw new Error(data.error || res.statusText);
+   return data;
+ }
+-const post = (path, body={}) => api(path, {method:"POST", body:JSON.stringify(body)});
++const post = (path, body = {}) => api(path, {method: "POST", body: JSON.stringify(body)});
+ 
+-function showLogin(){ $("#login").hidden=false; $("#app").hidden=true; }
+-function showApp(user){
+-  $("#login").hidden=true; $("#app").hidden=false;
+-  $("#who").textContent = `${user.display_name||user.username} (${user.role})`;
+-  loadDashboard();
++function toast(message, isError = false) {
++  const t = document.createElement("div");
++  t.className = "toast" + (isError ? " err" : "");
++  t.textContent = message;
++  $("#toasts").append(t);
++  setTimeout(() => t.remove(), isError ? 6000 : 3500);
+ }
++/** Run an async UI action; surface any error as a toast instead of failing silently. */
++async function run(fn) { try { return await fn(); } catch (e) { toast(e.message || String(e), true); } }
+ 
+-$("#login-form").addEventListener("submit", async e => {
+-  e.preventDefault();
+-  const fd = new FormData(e.target);
+-  try {
+-    const {user} = await post("/api/login", {username:fd.get("username"), password:fd.get("password")});
+-    showApp(user);
+-  } catch (err) { $("#login-error").textContent = err.message; }
+-});
+-$("#logout").addEventListener("click", async () => { await post("/api/logout"); showLogin(); });
+-
+-const loaders = {dashboard:loadDashboard, invoices:loadInvoices, crm:loadCrm,
+-                 inventory:loadInventory, data:loadData, automation:loadAutomation};
+-$("#tabs").addEventListener("click", e => {
+-  const btn = e.target.closest("button[data-tab]"); if (!btn) return;
+-  document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("active", b===btn));
+-  document.querySelectorAll("main section").forEach(s => s.hidden = s.id !== "tab-"+btn.dataset.tab);
+-  loaders[btn.dataset.tab]();
+-});
++// ------------------------------------------------------- dialogs (no prompt())
++function openDialog(content) {
++  const d = $("#dialog");
++  d.innerHTML = content.s;
++  d.showModal();
++  return new Promise(resolve => {
++    d.onclose = () => resolve(d.returnValue === "ok" ? Object.fromEntries(new FormData($("form", d))) : null);
++  });
++}
++const askNumber = (title, label, value = "", hint = "") => openDialog(html`
++  <form method="dialog"><h3 id="dialog-title">${title}</h3><p class="muted small">${hint}</p>
++  <label class="field">${label}<input name="n" type="number" step="any" value="${value}" required autofocus></label>
++  <div class="row"><button class="btn btn-ghost" value="cancel" formnovalidate>Cancel</button>
++  <button class="btn btn-primary" value="ok">Confirm</button></div></form>`).then(r => r && r.n);
++const showMessage = (title, body) => openDialog(html`
++  <form method="dialog"><h3 id="dialog-title">${title}</h3><div class="msg">${body}</div>
++  <div class="row"><button class="btn btn-primary" value="ok">Done</button></div></form>`);
++
++/** Widths are applied via CSSOM (allowed by CSP) from data-w="percent". */
++function applyWidths(root) { $$("[data-w]", root).forEach(el => { el.style.width = el.dataset.w + "%"; }); }
++const pct = (v, max) => max > 0 && v > 0 ? Math.max(2, Math.round(100 * v / max)) : 0;
++
++// -------------------------------------------------------------- auth/shell
++function showLogin() { me = null; $("#app").hidden = true; $("#login").hidden = false; }
++function showApp(user) {
++  me = user;
++  $("#login").hidden = true; $("#app").hidden = false;
++  $("#who-name").textContent = user.display_name || user.username;
++  $("#who-role").textContent = user.role;
++  route();
++}
++
++const TABS = {dashboard: loadDashboard, invoices: loadInvoices, crm: loadCrm,
++              inventory: loadInventory, data: loadData, automation: loadAutomation};
+ 
+-async function loadDashboard(){
++function route() {
++  if (!me) return;
++  const tab = TABS[location.hash.slice(1)] ? location.hash.slice(1) : "dashboard";
++  $$("#tabs a").forEach(a => { if (a.dataset.tab === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
++  run(TABS[tab]);
++}
++window.addEventListener("hashchange", route);
++
++function render(html_, after) {
++  const view = $("#view");
++  view.innerHTML = html_.s;
++  applyWidths(view);
++  if (after) after(view);
++}
++const head = (kicker, title, sub = "", actions = "") => html`
++  <div class="page-head"><div><p class="kicker">${kicker}</p><h2>${title}</h2>${sub ? html`<p>${sub}</p>` : ""}</div>
++  <div>${actions}</div></div>`;
++const table = (cols, rows_, empty) => rows_.length ? html`
++  <div class="table-wrap"><table><thead><tr>${cols.map(c => html`<th class="${c.r ? "r" : ""}">${c.t}</th>`)}</tr></thead>
++  <tbody>${rows_}</tbody></table></div>` : html`<p class="empty">${empty}</p>`;
++
++// -------------------------------------------------------------- dashboard
++async function loadDashboard() {
+   const d = await api("/api/dashboard");
+-  const aging = Object.entries(d.ar_aging).map(([b,v]) =>
+-    `<tr><td>${b}</td><td>${v.count}</td><td>${fmt(v.amount)}</td></tr>`).join("");
+-  $("#tab-dashboard").innerHTML = `
+-    <div class="kpis">
+-      ${[["Revenue collected",fmt(d.revenue_collected)],
+-         ["Receivables outstanding",fmt(d.receivables_outstanding)],
+-         ["Overdue invoices",d.overdue_invoices],
+-         ["Expected next 30 days",fmt(d.cashflow.expected_next_30_days)],
+-         ["Open pipeline",fmt(d.pipeline.open_pipeline_value)],
+-         ["Overdue follow-ups",d.overdue_follow_ups],
+-         ["Low-stock SKUs",d.low_stock_count],
+-         ["Inventory value",fmt(d.inventory_value)],
+-         ["Open tasks",d.open_tasks],
+-         ["Customers",d.customers]]
+-        .map(([l,v])=>`<div class="card kpi"><div class="value">${v}</div><div class="label">${l}</div></div>`).join("")}
+-    </div>
+-    <div class="grid2">
+-      <div class="card"><h2>Receivables aging</h2>
+-        <table><tr><th>Bucket</th><th>Invoices</th><th>Amount</th></tr>${aging}</table></div>
+-      <div class="card"><h2>Cash-flow outlook</h2>
+-        <p>Expected in next 7 days: <b>${fmt(d.cashflow.expected_next_7_days)}</b></p>
+-        <p>Expected in next 30 days: <b>${fmt(d.cashflow.expected_next_30_days)}</b></p>
+-        <p>Overdue right now: <b class="alert">${fmt(d.cashflow.overdue_total)}</b></p>
+-        <p class="muted">Lead conversion rate: ${d.pipeline.conversion_rate}%</p>
+-        <button class="primary" onclick="runAutomations()">▶ Run automations</button>
+-        <p id="auto-result" class="muted"></p></div>
+-    </div>`;
++  const aging = Object.entries(d.ar_aging);
++  const maxAge = Math.max(...aging.map(([, v]) => v.amount), 0);
++  const stages = ["new", "contacted", "qualified", "quoted", "won", "lost"];
++  const maxStage = Math.max(...stages.map(s => d.pipeline[s].count), 0);
++  const hour = new Date().getHours();
++  const greet = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
++  const tile = (label, value, extra = "") => html`<div class="card kpi ${extra}"><div class="label">${label}</div><div class="value num">${value}</div></div>`;
++  render(html`
++    ${head("Live dashboard", `${greet}, ${(me.display_name || me.username).split(" ")[0]}.`,
++      "Everything that needs your attention today, in one place.",
++      me.role === "admin" ? html`<button class="btn btn-primary" data-action="run-auto">▶ Run automations</button>` : "")}
++    <div class="stack">
++      <div class="kpis">
++        ${tile("Revenue collected", fmt(d.revenue_collected))}
++        ${tile("Receivables outstanding", fmt(d.receivables_outstanding))}
++        ${tile("Overdue invoices", d.overdue_invoices, d.overdue_invoices ? "bad" : "")}
++        ${tile("Expected next 30 days", fmt(d.cashflow.expected_next_30_days))}
++      </div>
++      <div class="kpis minor">
++        ${tile("Open pipeline", fmt(d.pipeline.open_pipeline_value), "small")}
++        ${tile("Overdue follow-ups", d.overdue_follow_ups, "small")}
++        ${tile("Low-stock SKUs", d.low_stock_count, "small")}
++        ${tile("Inventory value", fmt(d.inventory_value), "small")}
++        ${tile("Open tasks", d.open_tasks, "small")}
++        ${tile("Customers", d.customers, "small")}
++      </div>
++      <div class="grid2">
++        <div class="card"><p class="kicker">Receivables</p><h3>Aging</h3>
++          <div class="bars">${aging.map(([b, v]) => html`
++            <div class="barrow bk-${cls(b)}"><span class="name">${b}</span>
++            <div class="bar"><span data-w="${pct(v.amount, maxAge)}"></span></div>
++            <span class="val num">${fmt(v.amount)} <span class="muted small">(${v.count})</span></span></div>`)}</div></div>
++        <div class="card dark"><p class="kicker">Cash-flow outlook</p><h3>What's coming in</h3>
++          <p>Next 7 days <b class="num">${fmt(d.cashflow.expected_next_7_days)}</b></p>
++          <p>Next 30 days <b class="num">${fmt(d.cashflow.expected_next_30_days)}</b></p>
++          <p>Overdue right now <b class="num">${fmt(d.cashflow.overdue_total)}</b></p>
++          <p class="muted small">Lead conversion rate: ${d.pipeline.conversion_rate}%</p>
++          <p id="auto-result" class="muted small"></p></div>
++      </div>
++      <div class="card"><p class="kicker">CRM</p><h3>Pipeline by stage</h3>
++        <div class="bars">${stages.map(s => html`
++          <div class="barrow st-${s}"><span class="name">${s}</span>
++          <div class="bar"><span data-w="${pct(d.pipeline[s].count, maxStage)}"></span></div>
++          <span class="val num">${d.pipeline[s].count} · ${fmt(d.pipeline[s].value)}</span></div>`)}</div></div>
++    </div>`);
+ }
+ 
+-async function runAutomations(){
+-  try {
+-    const r = await post("/api/automations/run");
+-    const msg = r.count ? r.actions.join(" · ") : "No actions needed — everything is within thresholds.";
+-    const el = $("#auto-result"); if (el) el.textContent = msg;
+-    const el2 = $("#auto-result-2"); if (el2) el2.textContent = msg;
+-    if ($("#tab-automation").hidden === false) loadAutomation();
+-  } catch(e){ alert(e.message); }
++async function runAutomations() {
++  const r = await post("/api/automations/run");
++  const msg = r.count ? r.actions.join(" · ") : "No actions needed — everything is within thresholds.";
++  toast(r.count ? `Automations ran: ${r.count} action(s)` : "Nothing to do — all within thresholds");
++  const el = $("#auto-result"); if (el) el.textContent = msg;
++  if (location.hash === "#automation") loadAutomation();
++  else if (!el) route();
+ }
+ 
+-async function loadInvoices(){
++// --------------------------------------------------------------- invoices
++async function loadInvoices() {
+   const [invoices, customers, reminders] = await Promise.all([
+     api("/api/invoices"), api("/api/customers"), api("/api/reminders")]);
+-  $("#tab-invoices").innerHTML = `
+-    <div class="card"><h2>Invoices &amp; receivables</h2>
+-    <table><tr><th>Number</th><th>Customer</th><th>Due</th><th>Total</th><th>Paid</th><th>Balance</th><th>Status</th><th></th></tr>
+-    ${invoices.map(i=>`<tr><td>${i.number}</td><td>${esc(i.customer_name)}</td><td>${i.due_date}
+-      ${i.days_overdue?`<span class="alert">(${i.days_overdue}d overdue)</span>`:""}</td>
+-      <td>${fmt(i.total)}</td><td>${fmt(i.paid)}</td><td><b>${fmt(i.balance)}</b></td>
+-      <td><span class="badge b-${i.status}">${i.status}</span></td>
+-      <td>${i.balance>0?`<button class="small" onclick="payInvoice(${i.id},${i.balance})">Record payment</button>
+-      <button class="small" onclick="remind(${i.id})">Queue reminder</button>`:""}</td></tr>`).join("")}
+-    </table></div>
+-    <div class="card"><h3>New invoice</h3>
+-      <form class="inline" id="inv-form">
+-        <label>Customer <select name="customer_id">${customers.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join("")}</select></label>
+-        <label>Description <input name="description" required placeholder="Goods / services"></label>
+-        <label>Qty <input name="qty" type="number" value="1" min="1"></label>
+-        <label>Unit price (AED) <input name="unit_price" type="number" step="0.01" required></label>
+-        <button class="primary">Create invoice</button>
+-      </form></div>
+-    <div class="card"><h3>Reminder queue (${reminders.length})</h3>
+-      ${reminders.slice(0,10).map(r=>`<p class="small"><b>#${r.id}</b> [${r.channel}/${r.status}] ${esc(r.message)}</p>`).join("") || '<p class="muted">No reminders queued yet — run automations.</p>'}
+-    </div>`;
+-  $("#inv-form").addEventListener("submit", async e => {
+-    e.preventDefault(); const fd = new FormData(e.target);
+-    await post("/api/invoices", {customer_id:+fd.get("customer_id"),
+-      items:[{description:fd.get("description"), qty:+fd.get("qty"), unit_price:+fd.get("unit_price")}]});
+-    loadInvoices();
+-  });
+-}
+-async function payInvoice(id, balance){
+-  const amount = prompt(`Payment amount (balance ${fmt(balance)}):`, balance);
+-  if (!amount) return;
+-  await post(`/api/invoices/${id}/pay`, {amount:+amount}); loadInvoices();
+-}
+-async function remind(id){
+-  const r = await post(`/api/invoices/${id}/remind`);
+-  alert("Reminder queued:\n\n" + r.message); loadInvoices();
++  render(html`
++    ${head("Receivables", "Invoices & payments", "Track who owes you, chase it, and record it when it lands.")}
++    <div class="stack">
++      <div class="card"><h3>All invoices</h3>
++        ${table([{t: "Number"}, {t: "Customer"}, {t: "Due"}, {t: "Total", r: 1}, {t: "Paid", r: 1}, {t: "Balance", r: 1}, {t: "Status"}, {t: ""}],
++          invoices.map(i => html`<tr><td><b>${i.number}</b></td><td>${i.customer_name}</td>
++            <td>${i.due_date} ${i.days_overdue ? html`<span class="alert small">${i.days_overdue}d overdue</span>` : ""}</td>
++            <td class="r num">${fmt(i.total)}</td><td class="r num">${fmt(i.paid)}</td><td class="r num"><b>${fmt(i.balance)}</b></td>
++            <td>${badge(i.status)}</td>
++            <td>${i.balance > 0 && i.status !== "cancelled" ? html`<div class="actions">
++              <button class="btn btn-ghost btn-small" data-action="pay" data-id="${i.id}" data-balance="${i.balance}">Record payment</button>
++              <button class="btn btn-ghost btn-small" data-action="remind" data-id="${i.id}">Queue reminder</button></div>` : ""}</td></tr>`),
++          "No invoices yet.")}</div>
++      <div class="grid2">
++        <form class="card" data-form="invoice"><h3>New invoice</h3>
++          <label class="field">Customer <select name="customer_id" required>${customers.map(c => html`<option value="${c.id}">${c.name}</option>`)}</select></label>
++          <div class="lines" id="lines">${lineRow()}</div>
++          <p><button type="button" class="btn btn-ghost btn-small" data-action="add-line">+ Add line</button></p>
++          <button class="btn btn-primary">Create invoice</button></form>
++        <form class="card" data-form="customer"><h3>New customer</h3>
++          <label class="field">Name <input name="name" required></label>
++          <label class="field">Email <input name="email" type="email"></label>
++          <label class="field">Phone <input name="phone"></label>
++          <label class="field">City <input name="city"></label>
++          <label class="field">Payment terms (days) <input name="payment_terms_days" type="number" min="0" value="30"></label>
++          <button class="btn btn-primary">Add customer</button></form>
++      </div>
++      <div class="card"><h3>Reminder queue (${reminders.length})</h3>
++        ${reminders.length ? reminders.slice(0, 10).map(r => html`<div class="msg"><b>#${r.id}</b> ${badge(r.status)} <span class="muted small">${r.channel}</span><br>${r.message}</div>`)
++          : html`<p class="empty">No reminders queued yet — record one above or run automations.</p>`}</div>
++    </div>`);
+ }
++const lineRow = () => html`<div class="line-row">
++  <label class="field">Description <input name="description" required placeholder="Goods / services"></label>
++  <label class="field">Qty <input name="qty" type="number" value="1" min="0.01" step="any" required></label>
++  <label class="field">Unit price (AED) <input name="unit_price" type="number" step="0.01" min="0" required></label></div>`;
+ 
+-async function loadCrm(){
++// -------------------------------------------------------------------- CRM
++async function loadCrm() {
+   const [leads, stats] = await Promise.all([api("/api/leads"), api("/api/leads/stats")]);
+-  const stages = ["new","contacted","qualified","quoted","won","lost"];
+-  $("#tab-crm").innerHTML = `
+-    <div class="card"><h2>CRM pipeline</h2>
+-      <p class="muted">Open pipeline ${fmt(stats.open_pipeline_value)} · conversion ${stats.conversion_rate}%</p>
+-      <div class="pipeline">${stages.map(stage=>`
+-        <div class="stage"><h3>${stage} <span class="muted">(${stats[stage].count})</span></h3>
+-        ${leads.filter(l=>l.stage===stage).map(l=>`
+-          <div class="lead"><b>${esc(l.name)}</b><br><span class="muted">${esc(l.company||"")}</span><br>
+-          ${fmt(l.value)} · via ${esc(l.source)}<br>
+-          ${l.next_follow_up?`Follow up: ${l.next_follow_up} ${l.follow_up_overdue?'<span class="alert">overdue!</span>':""}<br>`:""}
+-          <select onchange="moveLead(${l.id}, this.value)">
+-            ${stages.map(s=>`<option ${s===stage?"selected":""}>${s}</option>`).join("")}
+-          </select></div>`).join("")}
+-        </div>`).join("")}
+-      </div></div>
+-    <div class="card"><h3>Add lead</h3>
+-      <form class="inline" id="lead-form">
+-        <label>Name <input name="name" required></label>
+-        <label>Company <input name="company"></label>
+-        <label>Email <input name="email" type="email"></label>
+-        <label>Value (AED) <input name="value" type="number" value="0"></label>
+-        <label>Source <input name="source" value="website"></label>
+-        <label>Follow up <input name="next_follow_up" type="date"></label>
+-        <button class="primary">Add lead</button>
+-      </form></div>`;
+-  $("#lead-form").addEventListener("submit", async e => {
+-    e.preventDefault(); const fd = new FormData(e.target);
+-    await post("/api/leads", Object.fromEntries(fd)); loadCrm();
+-  });
++  const stages = ["new", "contacted", "qualified", "quoted", "won", "lost"];
++  render(html`
++    ${head("Pipeline", "CRM pipeline", `Open pipeline ${fmt(stats.open_pipeline_value)} · conversion ${stats.conversion_rate}%`)}
++    <div class="stack">
++      <div class="pipeline">${stages.map(stage => html`
++        <div class="stage"><h4>${stage} <span class="muted">${stats[stage].count}</span></h4>
++        ${leads.filter(l => l.stage === stage).map(l => html`
++          <div class="lead"><b>${l.name}</b><br><span class="muted">${l.company || ""}</span><br>
++          <span class="num">${fmt(l.value)}</span> · via ${l.source}<br>
++          ${l.next_follow_up ? html`<span class="small">Follow up ${l.next_follow_up} ${l.follow_up_overdue ? html`<span class="alert">overdue</span>` : ""}</span><br>` : ""}
++          <select data-action="move-lead" data-id="${l.id}" aria-label="Move ${l.name} to stage">
++            ${stages.map(s => html`<option ${s === stage ? raw("selected") : ""}>${s}</option>`)}</select></div>`)}
++        </div>`)}</div>
++      <form class="card" data-form="lead"><h3>Add lead</h3>
++        <div class="grid-form">
++        <label class="field">Name <input name="name" required></label>
++        <label class="field">Company <input name="company"></label>
++        <label class="field">Email <input name="email" type="email"></label>
++        <label class="field">Value (AED) <input name="value" type="number" min="0" value="0"></label>
++        <label class="field">Source <input name="source" value="website"></label>
++        <label class="field">Follow up <input name="next_follow_up" type="date"></label>
++        <button class="btn btn-primary">Add lead</button></div></form>
++    </div>`);
+ }
+-async function moveLead(id, stage){ await post(`/api/leads/${id}/stage`, {stage}); loadCrm(); }
+ 
+-async function loadInventory(){
++// -------------------------------------------------------------- inventory
++async function loadInventory() {
+   const [products, pos, movements] = await Promise.all([
+     api("/api/products"), api("/api/purchase-orders"), api("/api/stock-movements")]);
+-  $("#tab-inventory").innerHTML = `
+-    <div class="card"><h2>Inventory</h2>
+-    <table><tr><th>SKU</th><th>Product</th><th>Stock</th><th>Reorder at</th><th>Unit cost</th><th>Stock value</th><th>Supplier</th><th></th></tr>
+-    ${products.map(p=>`<tr><td>${p.sku}</td><td>${esc(p.name)} ${p.low_stock?'<span class="badge b-low">low stock</span>':""}</td>
+-      <td><b>${p.stock_qty}</b></td><td>${p.reorder_point}</td><td>${fmt(p.unit_cost)}</td>
+-      <td>${fmt(p.stock_value)}</td><td>${esc(p.supplier_name||"")}</td>
+-      <td><button class="small" onclick="adjustStock(${p.id})">Adjust</button></td></tr>`).join("")}
+-    </table></div>
+-    <div class="grid2">
+-      <div class="card"><h3>Purchase orders</h3>
+-        ${pos.map(po=>`<p><b>${po.number}</b> <span class="badge b-${po.status}">${po.status}</span>
+-          ${esc(po.supplier_name||"")} · ${fmt(po.total)} · expected ${po.expected_date||"—"}
+-          ${po.status!=="received"?`<button class="small" onclick="receivePo(${po.id})">Receive stock</button>`:""}
+-          <br><span class="muted small">${po.items.map(i=>`${i.qty} × ${esc(i.product_name)}`).join(", ")}</span></p>`).join("")
+-          || '<p class="muted">No purchase orders yet — run automations to draft reorders.</p>'}
++  render(html`
++    ${head("Stock", "Inventory & purchasing", "Live stock levels, reorder alerts and a full movement ledger.")}
++    <div class="stack">
++      <div class="card"><h3>Products</h3>
++        ${table([{t: "SKU"}, {t: "Product"}, {t: "Stock"}, {t: "Reorder at", r: 1}, {t: "Unit cost", r: 1}, {t: "Stock value", r: 1}, {t: "Supplier"}, {t: ""}],
++          products.map(p => html`<tr class="${p.low_stock ? "low" : ""}"><td><b>${p.sku}</b></td>
++            <td>${p.name} ${p.low_stock ? badge("low") : ""}</td>
++            <td><div class="num"><b>${p.stock_qty}</b></div><div class="bar stockbar"><span data-w="${pct(p.stock_qty, Math.max(p.reorder_point * 3, p.stock_qty))}"></span></div></td>
++            <td class="r num">${p.reorder_point}</td><td class="r num">${fmt(p.unit_cost)}</td><td class="r num">${fmt(p.stock_value)}</td>
++            <td>${p.supplier_name || ""}</td>
++            <td><div class="actions"><button class="btn btn-ghost btn-small" data-action="adjust" data-id="${p.id}" data-sku="${p.sku}">Adjust</button></div></td></tr>`),
++          "No products yet.")}</div>
++      <div class="grid2">
++        <div class="card"><h3>Purchase orders</h3>
++          ${pos.length ? pos.map(po => html`<div class="msg"><b>${po.number}</b> ${badge(po.status)} ${po.supplier_name || ""}<br>
++            <span class="num">${fmt(po.total)}</span> · expected ${po.expected_date || "—"}<br>
++            <span class="muted small">${po.items.map(i => `${i.qty} × ${i.product_name}`).join(", ")}</span>
++            ${po.status !== "received" && po.status !== "cancelled" ? html`<br><button class="btn btn-ghost btn-small" data-action="receive-po" data-id="${po.id}">Receive stock</button>` : ""}</div>`)
++            : html`<p class="empty">No purchase orders yet — run automations to draft reorders.</p>`}</div>
++        <div class="card"><h3>Recent stock movements</h3>
++          ${movements.slice(0, 15).map(m => html`<div class="logline"><time>${m.created_at}</time><b>${m.sku}</b> · <b class="num">${m.delta > 0 ? "+" : ""}${m.delta}</b> · ${m.reason}</div>`)}</div>
+       </div>
+-      <div class="card"><h3>Recent stock movements</h3>
+-        ${movements.slice(0,15).map(m=>`<p class="small">${m.created_at} · ${m.sku} · <b>${m.delta>0?"+":""}${m.delta}</b> · ${esc(m.reason)}</p>`).join("")}
+-      </div>
+-    </div>`;
+-}
+-async function adjustStock(id){
+-  const delta = prompt("Stock adjustment (+receive / −issue):");
+-  if (!delta) return;
+-  try { await post(`/api/products/${id}/adjust`, {delta:+delta, reason:"manual adjustment"}); loadInventory(); }
+-  catch(e){ alert(e.message); }
++      <form class="card" data-form="product"><h3>New product</h3>
++        <div class="grid-form">
++        <label class="field">SKU <input name="sku" required></label>
++        <label class="field">Name <input name="name" required></label>
++        <label class="field">Category <input name="category"></label>
++        <label class="field">Unit cost <input name="unit_cost" type="number" min="0" step="0.01" value="0"></label>
++        <label class="field">Unit price <input name="unit_price" type="number" min="0" step="0.01" value="0"></label>
++        <label class="field">Opening stock <input name="stock_qty" type="number" min="0" value="0"></label>
++        <label class="field">Reorder point <input name="reorder_point" type="number" min="0" value="10"></label>
++        <label class="field">Reorder qty <input name="reorder_qty" type="number" min="1" value="50"></label>
++        <button class="btn btn-primary">Add product</button></div></form>
++    </div>`);
+ }
+-async function receivePo(id){ await post(`/api/purchase-orders/${id}/receive`); loadInventory(); }
+-
+-function loadData(){
+-  $("#tab-data").innerHTML = `
+-    <div class="card"><h2>Replace the spreadsheets</h2>
+-      <p class="muted">Import customers, products or leads from CSV. Every row is validated;
+-      bad rows are reported, good rows are imported — one source of truth in SQLite.</p>
+-      <form id="import-form">
+-        <label>Type <select name="kind"><option>customers</option><option>products</option><option>leads</option></select></label>
+-        <textarea name="csv" rows="8" placeholder="name,email,phone,city,payment_terms_days&#10;Example Trading LLC,accounts@example.com,+971 4 555 0199,Dubai,30"></textarea>
+-        <p><button class="primary">Import CSV</button></p>
+-      </form>
+-      <pre id="import-result"></pre>
+-      <h3>Export</h3>
+-      <p>${["customers","products","leads"].map(k=>`<a href="/api/export/${k}.csv"><button class="small">⬇ ${k}.csv</button></a>`).join(" ")}</p>
+-    </div>`;
+-  $("#import-form").addEventListener("submit", async e => {
+-    e.preventDefault(); const fd = new FormData(e.target);
+-    const res = await fetch(`/api/import/${fd.get("kind")}`,
+-      {method:"POST", headers:{"Content-Type":"text/csv"}, body:fd.get("csv")});
+-    $("#import-result").textContent = JSON.stringify(await res.json(), null, 2);
+-  });
++
++// ------------------------------------------------------------ import/export
++function loadData() {
++  render(html`
++    ${head("Data", "Replace the spreadsheets", "Import customers, products or leads from CSV. Every row is validated — bad rows are reported, good rows are imported.")}
++    <div class="stack">
++      <form class="card" data-form="import"><h3>Import CSV</h3>
++        <label class="field">Type <select name="kind"><option>customers</option><option>products</option><option>leads</option></select></label>
++        <label class="field">CSV <textarea name="csv" class="csv" required placeholder="name,email,phone,city,payment_terms_days&#10;Example Trading LLC,accounts@example.com,+971 4 555 0199,Dubai,30"></textarea></label>
++        <p><button class="btn btn-primary">Import CSV</button></p>
++        <pre id="import-result" class="result" hidden></pre></form>
++      <div class="card"><h3>Export</h3><p>
++        ${["customers", "products", "leads"].map(k => html`<a class="btn btn-ghost btn-small" href="/api/export/${k}.csv" download>⬇ ${k}.csv</a> `)}</p></div>
++    </div>`);
+ }
+ 
+-async function loadAutomation(){
++// -------------------------------------------------------------- automation
++async function loadAutomation() {
+   const [tasks, log] = await Promise.all([api("/api/tasks"), api("/api/automation-log")]);
+-  $("#tab-automation").innerHTML = `
+-    <div class="card"><h2>Automation rules</h2>
+-      <ul>
++  render(html`
++    ${head("Rules engine", "Automation & tasks", "Rules run on demand and never create duplicate open tasks.",
++      me.role === "admin" ? html`<button class="btn btn-primary" data-action="run-auto">▶ Run automations</button>` : "")}
++    <div class="stack">
++      <div class="card"><h3>Active rules</h3><ul class="rules">
+         <li>Invoice overdue ≥ 3 days → queue payment reminder + chase task</li>
+         <li>Stock at/below reorder point → draft purchase order + review task</li>
+-        <li>Lead idle ≥ 5 days or follow-up overdue → follow-up task</li>
+-      </ul>
+-      <button class="primary" onclick="runAutomations()">▶ Run automations</button>
+-      <p id="auto-result-2" class="muted"></p></div>
+-    <div class="grid2">
+-      <div class="card"><h3>Tasks</h3>
+-        ${tasks.map(t=>`<p>${t.status==="open"
+-          ? `<button class="small" onclick="doneTask(${t.id})">✓ Done</button>`
+-          : "✅"} ${esc(t.title)} <span class="muted small">(${t.kind})</span></p>`).join("")
+-          || '<p class="muted">No tasks yet.</p>'}
++        <li>Lead idle ≥ 5 days or follow-up overdue → follow-up task</li></ul></div>
++      <div class="grid2">
++        <div class="card"><h3>Tasks</h3>
++          ${tasks.length ? tasks.map(t => html`<div class="task ${t.status === "done" ? "done" : ""}">
++            ${t.status === "open" ? html`<button class="btn btn-ghost btn-small" data-action="task-done" data-id="${t.id}">✓ Done</button>` : html`<span>✅</span>`}
++            <div class="t">${t.title} <span class="muted small">(${t.kind})</span></div></div>`) : html`<p class="empty">No tasks yet.</p>`}</div>
++        <div class="card"><h3>Automation log</h3>
++          ${log.length ? log.map(l => html`<div class="logline"><time>${l.created_at}</time>${l.action}</div>`) : html`<p class="empty">Nothing logged yet.</p>`}</div>
+       </div>
+-      <div class="card"><h3>Automation log</h3>
+-        ${log.map(l=>`<p class="small">${l.created_at} · ${esc(l.action)}</p>`).join("")
+-          || '<p class="muted">Nothing logged yet.</p>'}
+-      </div>
+-    </div>`;
++    </div>`);
+ }
+-async function doneTask(id){ await post(`/api/tasks/${id}/done`); loadAutomation(); }
+ 
+-// resume session if cookie still valid
+-api("/api/me").then(showApp).catch(() => showLogin());
++// ----------------------------------------------------------------- events
++const actions = {
++  logout: async () => { await post("/api/logout"); showLogin(); },
++  demo: el => { const f = $("#login-form"); f.username.value = el.dataset.user; f.password.value = el.dataset.pass; },
++  "run-auto": runAutomations,
++  "add-line": () => $("#lines").insertAdjacentHTML("beforeend", lineRow().s),
++  pay: async el => {
++    const amount = await askNumber("Record payment", "Amount (AED)", el.dataset.balance,
++      `Outstanding balance: ${fmt(el.dataset.balance)}`);
++    if (!amount) return;
++    await post(`/api/invoices/${el.dataset.id}/pay`, {amount: +amount});
++    toast("Payment recorded"); await loadInvoices();
++  },
++  remind: async el => {
++    const r = await post(`/api/invoices/${el.dataset.id}/remind`);
++    await loadInvoices(); await showMessage("Reminder queued", r.message);
++  },
++  adjust: async el => {
++    const delta = await askNumber(`Adjust stock — ${el.dataset.sku}`, "Change (+ receive / − issue)", "",
++      "Use a negative number to remove stock.");
++    if (!delta || !+delta) return;
++    await post(`/api/products/${el.dataset.id}/adjust`, {delta: Math.trunc(+delta), reason: "manual adjustment"});
++    toast("Stock updated"); await loadInventory();
++  },
++  "receive-po": async el => { await post(`/api/purchase-orders/${el.dataset.id}/receive`); toast("Stock received"); await loadInventory(); },
++  "task-done": async el => { await post(`/api/tasks/${el.dataset.id}/done`); await loadAutomation(); },
++};
++document.addEventListener("click", e => {
++  const el = e.target.closest("[data-action]");
++  if (!el || el.tagName === "SELECT") return;
++  e.preventDefault();
++  el.disabled = true;
++  run(() => actions[el.dataset.action](el)).finally(() => { el.disabled = false; });
++});
++document.addEventListener("change", e => {
++  const el = e.target.closest("select[data-action='move-lead']");
++  if (el) run(async () => { await post(`/api/leads/${el.dataset.id}/stage`, {stage: el.value}); toast(`Moved to ${el.value}`); await loadCrm(); });
++});
++
++const forms = {
++  login: async f => {
++    $("#login-error").textContent = "";
++    try {
++      const {user} = await post("/api/login", {username: f.username.value, password: f.password.value});
++      showApp(user);
++    } catch (err) { $("#login-error").textContent = err.message; }
++  },
++  invoice: async f => {
++    const rows_ = $$(".line-row", f);
++    const items = rows_.map(r => ({description: $("[name=description]", r).value, qty: +$("[name=qty]", r).value,
++                                   unit_price: +$("[name=unit_price]", r).value}));
++    await post("/api/invoices", {customer_id: +f.customer_id.value, items});
++    toast("Invoice created"); await loadInvoices();
++  },
++  customer: async f => { await post("/api/customers", Object.fromEntries(new FormData(f))); toast("Customer added"); await loadInvoices(); },
++  lead: async f => {
++    const data = Object.fromEntries(new FormData(f));
++    if (!data.next_follow_up) delete data.next_follow_up;
++    await post("/api/leads", data); toast("Lead added"); await loadCrm();
++  },
++  product: async f => { await post("/api/products", Object.fromEntries(new FormData(f))); toast("Product added"); await loadInventory(); },
++  import: async f => {
++    const res = await fetch(`/api/import/${f.kind.value}`, {method: "POST", headers: {"Content-Type": "text/csv"}, body: f.csv.value});
++    const data = await res.json();
++    if (!res.ok) throw new Error(data.error || res.statusText);
++    const out = $("#import-result"); out.hidden = false; out.textContent = JSON.stringify(data, null, 2);
++    toast(`Imported ${data.imported} row(s)${data.errors.length ? `, ${data.errors.length} rejected` : ""}`, data.errors.length > 0);
++  },
++};
++document.addEventListener("submit", e => {
++  const f = e.target.closest("form[data-form]");
++  if (!f) return;
++  e.preventDefault();
++  const btn = $("button:not([type=button])", f);
++  if (btn) btn.disabled = true;
++  run(() => forms[f.dataset.form](f)).finally(() => { if (btn) btn.disabled = false; });
++});
++
++// Resume an existing session if the cookie is still valid.
++api("/api/me").then(showApp).catch(showLogin);
+diff --git a/static/index.html b/static/index.html
+index 4b039ef..10c04c2 100644
+--- a/static/index.html
++++ b/static/index.html
+@@ -3,45 +3,70 @@
+ <head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width, initial-scale=1">
+-<title>OpsPilot — SMB Operations Platform</title>
++<meta name="description" content="OpsPilot — invoicing, CRM, inventory and automation in one place.">
++<title>OpsPilot — 5 problems. 1 system.</title>
++<link rel="icon" href="data:,">
++<link rel="preconnect" href="https://fonts.googleapis.com">
++<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
++<link href="https://fonts.googleapis.com/css2?family=Sora:wght@600;700;800&family=Manrope:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
+ <link rel="stylesheet" href="/static/style.css">
+ </head>
+ <body>
+-<div id="login" class="login-wrap">
+-  <form id="login-form" class="card login-card">
+-    <h1>🛩️ OpsPilot</h1>
+-    <p class="muted">SMB Operations Platform — invoicing, CRM, inventory &amp; automation in one place.</p>
+-    <label>Username <input name="username" value="admin" required></label>
+-    <label>Password <input name="password" type="password" value="admin123" required></label>
+-    <button type="submit">Sign in</button>
+-    <p class="muted small">Demo: <code>admin / admin123</code> · <code>staff / staff123</code></p>
+-    <p id="login-error" class="error"></p>
++
++<!-- ============ Sign in ============ -->
++<div id="login" class="login-wrap" hidden>
++  <div class="login-hero">
++    <p class="kicker">SMB operations platform</p>
++    <h1>5 problems.<br><span class="accent">1 system.</span></h1>
++    <p class="sub">Invoicing &amp; receivables, CRM pipeline, inventory, automations and a live dashboard — one source of truth for your business.</p>
++    <ul class="trust">
++      <li>One-time payment</li>
++      <li>Your data stays yours</li>
++      <li>No spreadsheets to chase</li>
++    </ul>
++  </div>
++  <form id="login-form" class="card login-card" data-form="login" autocomplete="on">
++    <div class="brand"><span class="mark" aria-hidden="true"></span>OpsPilot</div>
++    <h2>Sign in</h2>
++    <p class="muted small">Welcome back. Pick up where your operations left off.</p>
++    <label class="field">Username <input name="username" value="admin" autocomplete="username" required></label>
++    <label class="field">Password <input name="password" type="password" value="admin123" autocomplete="current-password" required></label>
++    <p id="login-error" class="error" role="alert"></p>
++    <button type="submit" class="btn btn-primary">Sign in</button>
++    <div class="demo-creds">
++      <span class="muted small">Demo accounts:</span>
++      <button type="button" class="chip" data-action="demo" data-user="admin" data-pass="admin123">admin</button>
++      <button type="button" class="chip" data-action="demo" data-user="staff" data-pass="staff123">staff</button>
++    </div>
+   </form>
+ </div>
+ 
++<!-- ============ App ============ -->
+ <div id="app" hidden>
+-  <header>
+-    <div class="brand">🛩️ OpsPilot</div>
+-    <nav id="tabs">
+-      <button data-tab="dashboard" class="active">Dashboard</button>
+-      <button data-tab="invoices">Invoices &amp; Receivables</button>
+-      <button data-tab="crm">CRM Pipeline</button>
+-      <button data-tab="inventory">Inventory</button>
+-      <button data-tab="data">Import / Export</button>
+-      <button data-tab="automation">Automation &amp; Tasks</button>
++  <header class="site">
++    <a class="brand" href="#dashboard" aria-label="OpsPilot dashboard"><span class="mark" aria-hidden="true"></span>OpsPilot</a>
++    <nav id="tabs" aria-label="Sections">
++      <a href="#dashboard" data-tab="dashboard">Dashboard</a>
++      <a href="#invoices" data-tab="invoices">Invoices</a>
++      <a href="#crm" data-tab="crm">CRM</a>
++      <a href="#inventory" data-tab="inventory">Inventory</a>
++      <a href="#data" data-tab="data">Import / Export</a>
++      <a href="#automation" data-tab="automation">Automation</a>
+     </nav>
+-    <div class="userbox"><span id="who"></span> <button id="logout">Log out</button></div>
++    <div class="userbox">
++      <div class="who"><span id="who-name"></span><small id="who-role"></small></div>
++      <button class="btn btn-ghost btn-small" data-action="logout">Log out</button>
++    </div>
+   </header>
+-  <main>
+-    <section id="tab-dashboard"></section>
+-    <section id="tab-invoices" hidden></section>
+-    <section id="tab-crm" hidden></section>
+-    <section id="tab-inventory" hidden></section>
+-    <section id="tab-data" hidden></section>
+-    <section id="tab-automation" hidden></section>
+-  </main>
+-  <footer>OpsPilot · built by Muhammad Shahzeb Malik, Dubai, UAE · Claris FileMaker / ERP / CRM / AI automation</footer>
++  <main id="view" tabindex="-1"></main>
++  <footer class="site"><div>
++    <span><b>OpsPilot</b> · built by Muhammad Shahzeb Malik, Dubai, UAE</span>
++    <span>Claris FileMaker · ERP · CRM · AI automation</span>
++  </div></footer>
+ </div>
++
++<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
++<div id="toasts" aria-live="polite"></div>
+ <script src="/static/app.js"></script>
+ </body>
+ </html>
+diff --git a/static/style.css b/static/style.css
+index d24f819..ad5ace9 100644
+--- a/static/style.css
++++ b/static/style.css
+@@ -1,40 +1,210 @@
+-:root{--navy:#0f2340;--teal:#0e7490;--bg:#f4f7fb;--card:#fff;--muted:#64748b;--bad:#dc2626;--warn:#d97706;--good:#059669}
+-*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:#0f172a}
+-header{display:flex;flex-wrap:wrap;gap:1rem;align-items:center;background:var(--navy);color:#fff;padding:.7rem 1.2rem}
+-.brand{font-weight:800;font-size:1.25rem}
+-nav{display:flex;flex-wrap:wrap;gap:.4rem;flex:1}
+-nav button{background:transparent;color:#cbd5e1;border:1px solid #334155;border-radius:999px;padding:.35rem .8rem;cursor:pointer}
+-nav button.active{background:var(--teal);color:#fff;border-color:var(--teal)}
+-.userbox button{cursor:pointer}
+-main{max-width:1200px;margin:1.2rem auto;padding:0 1rem}
+-footer{text-align:center;color:var(--muted);font-size:.85rem;padding:1.5rem}
+-.card{background:var(--card);border-radius:12px;padding:1rem 1.2rem;box-shadow:0 1px 4px rgba(15,35,64,.08);margin-bottom:1rem}
+-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:1rem}
+-.kpi .value{font-size:1.55rem;font-weight:800;color:var(--navy)}
+-.kpi .label{color:var(--muted);font-size:.85rem}
+-table{width:100%;border-collapse:collapse;font-size:.92rem}
+-th,td{text-align:left;padding:.45rem .5rem;border-bottom:1px solid #e2e8f0}
+-th{color:var(--muted);font-weight:600}
+-.badge{border-radius:999px;padding:.1rem .55rem;font-size:.78rem;font-weight:700}
+-.b-overdue,.b-low{background:#fee2e2;color:var(--bad)}
+-.b-paid,.b-won{background:#d1fae5;color:var(--good)}
+-.b-sent,.b-new,.b-draft{background:#e0f2fe;color:var(--teal)}
+-.b-partial,.b-quoted,.b-qualified{background:#fef3c7;color:var(--warn)}
+-.b-lost{background:#e5e7eb;color:#475569}
+-button.primary{background:var(--teal);color:#fff;border:0;border-radius:8px;padding:.5rem 1rem;cursor:pointer;font-weight:600}
+-button.small{padding:.2rem .6rem;font-size:.82rem;border-radius:6px;border:1px solid #cbd5e1;background:#fff;cursor:pointer}
+-.muted{color:var(--muted)}.small{font-size:.85rem}.error{color:var(--bad)}
+-.login-wrap{display:grid;place-items:center;min-height:100vh}
+-.login-card{width:min(380px,92vw)}
+-.login-card label{display:block;margin:.7rem 0}
+-.login-card input{width:100%;padding:.55rem;border:1px solid #cbd5e1;border-radius:8px;margin-top:.25rem}
+-.login-card button{width:100%;background:var(--teal);color:#fff;border:0;border-radius:8px;padding:.65rem;font-weight:700;cursor:pointer}
+-form.inline{display:flex;flex-wrap:wrap;gap:.5rem;align-items:end}
+-form.inline label{font-size:.85rem;color:var(--muted)}
+-form.inline input,form.inline select,textarea{display:block;padding:.45rem;border:1px solid #cbd5e1;border-radius:8px;margin-top:.2rem}
+-textarea{width:100%;font-family:ui-monospace,monospace}
+-.pipeline{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.8rem}
+-.stage h3{margin:.2rem 0;text-transform:capitalize}
+-.lead{border:1px solid #e2e8f0;border-radius:10px;padding:.6rem;margin:.5rem 0;background:#fbfdff}
+-.alert{color:var(--bad);font-weight:700}
+-.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:1rem}
++/* OpsPilot app UI — shares its design language with the OpsPilot website:
++   Glacier blue + Navy + Lemon, Sora / Manrope / IBM Plex Mono, frosted-glass cards. */
++:root{
++  --glacier:#62A7EA; --glacier-light:#A9D2F7; --glacier-pale:#E3F1FD; --glacier-deep:#256FB8;
++  --navy:#0C1B48; --navy-2:#16295E; --lemon:#F2EA1E; --white:#fff;
++  --ink:#0C1B48; --ink-soft:#243A6E; --ink-faint:#35508A;
++  --line:rgba(12,27,72,.16); --panel:rgba(255,255,255,.94);
++  --good:#1B7F4B; --good-bg:#E3F6EA; --bad:#B3261E; --bad-bg:#FDE8E6; --warn:#8A5A00; --warn-bg:#FFF3C4;
++  --radius:20px;
++}
++*{box-sizing:border-box}
++[hidden]{display:none !important}
++html{scroll-behavior:smooth}
++body{
++  margin:0; color:var(--ink); min-height:100vh;
++  font-family:"Manrope",system-ui,-apple-system,"Segoe UI",sans-serif; line-height:1.5;
++  background:
++    radial-gradient(1100px 700px at 88% -12%, rgba(242,234,30,.38), transparent 55%),
++    radial-gradient(1000px 760px at -12% 26%, rgba(255,255,255,.55), transparent 60%),
++    linear-gradient(180deg, var(--glacier) 0%, #8FC3F3 34%, var(--glacier-pale) 62%, #F4FAFF 100%);
++  background-attachment:fixed;
++}
++h1,h2,h3{font-family:"Sora",sans-serif; line-height:1.12; margin:0}
++a{color:var(--glacier-deep)}
++button,input,select,textarea{font:inherit; color:inherit}
++button{cursor:pointer}
++:focus-visible{outline:3px solid var(--navy); box-shadow:0 0 0 5px var(--lemon); outline-offset:3px; border-radius:6px}
++.muted{color:var(--ink-soft)} .small{font-size:.86rem} .num{font-variant-numeric:tabular-nums}
++.alert{color:var(--bad); font-weight:700}
++.kicker{font-family:"IBM Plex Mono",monospace; font-size:.78rem; font-weight:600;
++  letter-spacing:.22em; text-transform:uppercase; color:var(--navy); margin:0 0 .6rem}
++
++/* ---------- buttons ---------- */
++.btn{display:inline-flex; align-items:center; justify-content:center; gap:.5rem; min-height:46px;
++  padding:.65rem 1.3rem; border-radius:14px; border:1px solid transparent; font-weight:800; font-size:.96rem;
++  text-decoration:none; transition:transform .15s ease, box-shadow .15s ease, background .15s ease}
++.btn-primary{background:var(--lemon); color:var(--navy); box-shadow:0 10px 28px rgba(12,27,72,.28)}
++.btn-primary:hover{transform:translateY(-2px); box-shadow:0 14px 34px rgba(12,27,72,.36)}
++.btn-ghost{background:rgba(255,255,255,.88); color:var(--navy); border-color:rgba(12,27,72,.35)}
++.btn-ghost:hover{border-color:var(--navy); background:#fff; transform:translateY(-2px)}
++.btn-small{min-height:36px; padding:.35rem .85rem; font-size:.85rem; border-radius:10px}
++.btn[disabled]{opacity:.55; pointer-events:none}
++
++/* ---------- cards ---------- */
++.card{background:var(--panel); border:1px solid var(--line); border-radius:var(--radius);
++  backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);
++  box-shadow:0 24px 55px rgba(12,27,72,.16); padding:clamp(1.1rem,2.4vw,1.7rem)}
++.card h3{font-size:1.08rem; margin-bottom:.9rem}
++.card.dark{--ink:#fff; --ink-soft:#CFE6FB; --ink-faint:#A9D2F7; --line:rgba(98,167,234,.4); color:#fff;
++  background:linear-gradient(180deg,var(--navy-2),var(--navy) 60%); border-color:var(--navy);
++  box-shadow:0 30px 70px rgba(12,27,72,.4)}
++.card.dark .muted{color:#CFE6FB}
++.card.dark .kicker{color:var(--lemon)}
++.card.dark p{margin:.55rem 0}
++.card.dark b{color:var(--lemon)}
++
++/* ---------- login ---------- */
++.login-wrap{min-height:100vh; display:grid; grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr);
++  gap:clamp(2rem,6vw,5rem); align-items:center; max-width:1240px; margin:0 auto; padding:clamp(1.5rem,5vw,3rem)}
++.login-hero h1{font-size:clamp(2.8rem,7.4vw,5.2rem); font-weight:800; letter-spacing:-.02em}
++.login-hero .accent{display:inline-block; background:var(--lemon); color:var(--navy); padding:.02em .16em .06em;
++  border-radius:.14em; transform:rotate(-1.2deg); box-shadow:0 14px 34px rgba(12,27,72,.28)}
++.login-hero p.sub{margin:1.3rem 0 0; font-size:clamp(1.02rem,1.8vw,1.22rem); color:var(--ink-soft); max-width:34rem}
++.trust{display:flex; flex-wrap:wrap; gap:.5rem 1.4rem; margin:1.6rem 0 0; padding:0; list-style:none;
++  color:var(--ink-faint); font-weight:600; font-size:.92rem}
++.trust li{display:flex; align-items:center; gap:.45rem}
++.trust li::before{content:""; width:9px; height:9px; border-radius:50%; background:var(--lemon); border:2px solid var(--navy)}
++.login-card{max-width:420px; width:100%; justify-self:end; padding:clamp(1.5rem,3vw,2.1rem)}
++.login-card h2{font-size:1.5rem; margin:1.1rem 0 .3rem}
++.field{display:block; margin:.9rem 0 0; font-weight:700; font-size:.88rem; color:var(--ink-soft)}
++.field input,.field select,.field textarea{display:block; width:100%; margin-top:.3rem; padding:.7rem .85rem;
++  border:1px solid rgba(12,27,72,.28); border-radius:12px; background:#fff; font-weight:500; font-size:.98rem}
++.field input:focus,.field select:focus,.field textarea:focus{border-color:var(--navy)}
++.login-card .btn{width:100%; margin-top:1.3rem}
++.error{color:var(--bad); font-weight:700; min-height:1.3em; margin:.8rem 0 0}
++.demo-creds{margin-top:1.1rem; padding-top:1rem; border-top:1px dashed var(--line); display:flex; flex-wrap:wrap; gap:.5rem; align-items:center}
++.chip{border:1px solid var(--glacier-deep); background:var(--glacier-pale); color:var(--navy); border-radius:999px;
++  padding:.3rem .8rem; font-weight:800; font-size:.82rem}
++.chip:hover{background:var(--lemon); border-color:var(--navy)}
++
++/* ---------- app shell ---------- */
++header.site{position:sticky; top:0; z-index:20; display:flex; align-items:center; gap:1.2rem;
++  padding:.65rem clamp(1rem,3vw,2.2rem);
++  background:linear-gradient(180deg,rgba(98,167,234,.96),rgba(98,167,234,.82));
++  backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); border-bottom:1px solid rgba(12,27,72,.12)}
++.brand{display:flex; align-items:center; gap:.55rem; font-family:"Sora",sans-serif; font-weight:800; font-size:1.15rem;
++  color:var(--ink); text-decoration:none; flex:none}
++.brand .mark{width:30px; height:30px; border-radius:9px; background:var(--lemon); position:relative; flex:none;
++  box-shadow:0 4px 18px rgba(12,27,72,.35)}
++.brand .mark::after{content:""; position:absolute; inset:8px 7px; border:2.5px solid var(--navy); border-top:none; border-radius:0 0 8px 8px}
++.brand .mark::before{content:""; position:absolute; left:50%; top:5px; width:5px; height:5px; margin-left:-2.5px; border-radius:50%; background:var(--navy)}
++nav#tabs{display:flex; gap:.35rem; overflow-x:auto; scrollbar-width:none; margin-left:.5rem; padding:.2rem}
++nav#tabs::-webkit-scrollbar{display:none}
++nav#tabs a{white-space:nowrap; text-decoration:none; font-weight:800; font-size:.9rem; color:var(--ink-soft);
++  padding:.5rem .95rem; border-radius:999px; border:1px solid transparent; min-height:40px; display:inline-flex; align-items:center}
++nav#tabs a:hover{background:rgba(255,255,255,.65); color:var(--navy)}
++nav#tabs a[aria-current="page"]{background:var(--lemon); color:var(--navy); border-color:var(--navy); box-shadow:0 8px 20px rgba(12,27,72,.25)}
++.userbox{margin-left:auto; display:flex; align-items:center; gap:.7rem; flex:none}
++.userbox .who{font-weight:700; font-size:.88rem; text-align:right; line-height:1.2}
++.userbox .who small{display:block; font-family:"IBM Plex Mono",monospace; font-size:.7rem; letter-spacing:.1em; text-transform:uppercase; color:var(--ink-faint)}
++main{max-width:1240px; margin:0 auto; padding:clamp(1.4rem,3vw,2.4rem) clamp(1rem,3vw,2rem) 4rem}
++.page-head{display:flex; flex-wrap:wrap; gap:1rem; align-items:flex-end; justify-content:space-between; margin-bottom:1.5rem}
++.page-head h2{font-size:clamp(1.7rem,3.6vw,2.5rem); font-weight:800; letter-spacing:-.01em}
++.page-head p{margin:.4rem 0 0; color:var(--ink-soft)}
++.stack{display:grid; gap:1.1rem}
++.grid2{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1.1rem}
++.grid3{display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:1.1rem}
++footer.site{background:var(--navy); color:#CFE6FB; font-size:.9rem}
++footer.site div{max-width:1240px; margin:0 auto; padding:1.4rem clamp(1rem,3vw,2rem); display:flex; flex-wrap:wrap; gap:.6rem 2rem; justify-content:space-between}
++footer.site b{color:#fff}
++
++/* ---------- KPI tiles ---------- */
++.kpis{display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1rem}
++.kpi{padding:1.2rem 1.25rem}
++.kpi .label{font-family:"IBM Plex Mono",monospace; font-size:.72rem; letter-spacing:.14em; text-transform:uppercase; color:var(--ink-faint); font-weight:600}
++.kpi .value{font-family:"Sora",sans-serif; font-weight:800; font-size:clamp(1.35rem,2.4vw,1.9rem); margin-top:.45rem;
++  background:linear-gradient(transparent 62%,var(--lemon) 62%,var(--lemon) 94%,transparent 94%); display:inline-block; padding:0 .08em}
++.kpi.small .value{font-size:1.3rem}
++.kpi.bad .value{background:linear-gradient(transparent 62%,#F7B8B2 62%,#F7B8B2 94%,transparent 94%)}
++.kpis.minor{grid-template-columns:repeat(6,minmax(0,1fr))}
++
++/* ---------- bars ---------- */
++.bars{display:grid; gap:.75rem}
++.barrow{display:grid; grid-template-columns:5.2rem 1fr auto; gap:.8rem; align-items:center; font-size:.9rem}
++.barrow .name{font-weight:800; text-transform:capitalize}
++.bar{height:14px; border-radius:999px; background:rgba(12,27,72,.09); overflow:hidden}
++.bar span{display:block; height:100%; border-radius:999px; background:var(--glacier-deep)}
++.bk-current .bar span,.st-new .bar span{background:var(--glacier)}
++.bk-1-30 .bar span,.st-contacted .bar span{background:var(--glacier-deep)}
++.bk-31-60 .bar span,.st-qualified .bar span{background:#D7CE0A}
++.bk-61-90 .bar span,.st-quoted .bar span{background:#E08A00}
++.bk-90 .bar span,.st-lost .bar span{background:var(--bad)}
++.st-won .bar span{background:var(--good)}
++.barrow .val{font-weight:700; text-align:right; white-space:nowrap}
++.stockbar{width:90px; height:8px}
++.low .stockbar span{background:var(--bad)}
++
++/* ---------- tables ---------- */
++.table-wrap{overflow-x:auto; margin:0 -.4rem}
++table{width:100%; border-collapse:collapse; font-size:.92rem}
++th{font-family:"IBM Plex Mono",monospace; font-size:.7rem; letter-spacing:.12em; text-transform:uppercase; color:var(--ink-faint);
++  text-align:left; font-weight:600; padding:.55rem .6rem; border-bottom:2px solid var(--line); white-space:nowrap}
++td{padding:.75rem .6rem; border-bottom:1px solid var(--line); vertical-align:middle}
++tbody tr:hover{background:rgba(98,167,234,.1)}
++td.r,th.r{text-align:right}
++td.num,td:first-child{white-space:nowrap}
++td .actions{display:flex; gap:.4rem; justify-content:flex-end; flex-wrap:wrap}
++.empty{padding:1.2rem; text-align:center; color:var(--ink-soft)}
++
++/* ---------- badges ---------- */
++.badge{display:inline-flex; align-items:center; padding:.18rem .6rem; border-radius:999px; font-weight:800; font-size:.74rem;
++  letter-spacing:.02em; text-transform:capitalize; border:1px solid transparent; white-space:nowrap}
++.b-paid,.b-won,.b-received{background:var(--good-bg); color:var(--good); border-color:rgba(27,127,75,.3)}
++.b-overdue,.b-lost,.b-low,.b-cancelled{background:var(--bad-bg); color:var(--bad); border-color:rgba(179,38,30,.3)}
++.b-partial,.b-quoted,.b-qualified{background:var(--warn-bg); color:var(--warn); border-color:rgba(138,90,0,.3)}
++.b-sent,.b-new,.b-contacted{background:var(--glacier-pale); color:var(--glacier-deep); border-color:rgba(37,111,184,.3)}
++.b-draft{background:#EEF1F7; color:var(--ink-soft); border-color:var(--line)}
++
++/* ---------- pipeline ---------- */
++.pipeline{display:grid; grid-template-columns:repeat(6,minmax(172px,1fr)); gap:.8rem; overflow-x:auto; padding-bottom:.4rem}
++.stage{background:rgba(227,241,253,.7); border:1px solid var(--line); border-radius:16px; padding:.8rem; min-height:140px}
++.stage h4{margin:0 0 .7rem; font-family:"Sora",sans-serif; font-size:.9rem; text-transform:capitalize; display:flex; justify-content:space-between}
++.lead{background:#fff; border:1px solid var(--line); border-radius:14px; padding:.8rem; margin-bottom:.6rem; font-size:.88rem;
++  box-shadow:0 6px 16px rgba(12,27,72,.08)}
++.lead b{font-family:"Sora",sans-serif}
++.lead select{margin-top:.5rem; width:100%; padding:.35rem .5rem; border-radius:8px; border:1px solid var(--line); background:var(--glacier-pale); font-weight:700}
++
++/* ---------- forms ---------- */
++div.grid-form{display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:0 1rem; align-items:end}
++div.grid-form .btn{margin-top:1.1rem}
++.lines{display:grid; gap:.1rem}
++.line-row{display:grid; grid-template-columns:2fr .7fr 1fr; gap:.8rem}
++textarea.csv{min-height:170px; font-family:"IBM Plex Mono",monospace; font-size:.85rem}
++pre.result{background:var(--navy); color:#CFE6FB; padding:1rem; border-radius:14px; overflow:auto; font-size:.84rem; max-height:300px}
++.rules{margin:0; padding:0; list-style:none; display:grid; gap:.6rem}
++.rules li{display:flex; gap:.7rem; font-weight:600}
++.rules li::before{content:"✓"; color:var(--glacier-deep); font-weight:800}
++.task{display:flex; gap:.7rem; align-items:flex-start; padding:.6rem 0; border-bottom:1px solid var(--line)}
++.task:last-child{border:0}
++.task.done .t{text-decoration:line-through; color:var(--ink-faint)}
++.logline{font-size:.85rem; padding:.45rem 0; border-bottom:1px solid var(--line)}
++.logline time{font-family:"IBM Plex Mono",monospace; color:var(--ink-faint); font-size:.75rem; display:block}
++.msg{background:var(--glacier-pale); border:1px solid var(--line); border-radius:12px; padding:.7rem .9rem; font-size:.88rem; margin-bottom:.6rem}
++
++/* ---------- dialog + toast ---------- */
++dialog{border:0; border-radius:var(--radius); padding:1.6rem; max-width:min(480px,92vw); width:100%;
++  box-shadow:0 40px 90px rgba(12,27,72,.45); color:var(--ink)}
++dialog::backdrop{background:rgba(12,27,72,.55); backdrop-filter:blur(3px)}
++dialog h3{font-size:1.25rem; margin-bottom:.5rem}
++dialog .row{display:flex; gap:.6rem; justify-content:flex-end; margin-top:1.3rem}
++#toasts{position:fixed; right:1rem; bottom:1rem; z-index:100; display:grid; gap:.6rem; max-width:min(380px,90vw)}
++.toast{background:var(--navy); color:#fff; border-radius:14px; padding:.8rem 1.1rem; font-weight:600; font-size:.92rem;
++  border-left:6px solid var(--lemon); box-shadow:0 18px 40px rgba(12,27,72,.4); animation:rise .25s ease}
++.toast.err{border-left-color:#FF8A80}
++@keyframes rise{from{opacity:0; transform:translateY(10px)}to{opacity:1; transform:none}}
++
++/* ---------- responsive ---------- */
++@media (max-width:1000px){
++  .kpis{grid-template-columns:repeat(2,minmax(0,1fr))} .kpis.minor{grid-template-columns:repeat(3,minmax(0,1fr))}
++  .grid2,.grid3{grid-template-columns:1fr}
++  .login-wrap{grid-template-columns:1fr} .login-card{justify-self:stretch; max-width:none}
++}
++@media (max-width:760px){
++  header.site{flex-wrap:wrap; gap:.4rem .8rem} nav#tabs{order:3; width:100%; margin:0}
++  .userbox .who{display:none}
++  .kpis.minor{grid-template-columns:repeat(2,minmax(0,1fr))}
++  .line-row{grid-template-columns:1fr 1fr}
++}
++@media (max-width:480px){ .kpis{grid-template-columns:1fr} }
++@media (prefers-reduced-motion:reduce){ html{scroll-behavior:auto} .btn,.toast{transition:none; animation:none} }
+diff --git a/tests/test_http.py b/tests/test_http.py
+new file mode 100644
+index 0000000..7967fcf
+--- /dev/null
++++ b/tests/test_http.py
+@@ -0,0 +1,104 @@
++"""HTTP-level tests: run the real server on a random port against a temp database."""
++import http.client
++import json
++import os
++import sys
++import tempfile
++import threading
++import unittest
++from http.server import ThreadingHTTPServer
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++os.environ["OPSPILOT_DB"] = os.path.join(tempfile.mkdtemp(), "http.db")
++
++import app
++import db
++
++
++class HttpTest(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        db.init_db().close()
++        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
++        cls.port = cls.server.server_address[1]
++        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
++
++    @classmethod
++    def tearDownClass(cls):
++        cls.server.shutdown()
++
++    def req(self, method, path, body=None, cookie=None, raw=None):
++        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
++        headers = {"Content-Type": "application/json"}
++        if cookie:
++            headers["Cookie"] = cookie
++        data = raw if raw is not None else (json.dumps(body) if body is not None else None)
++        c.request(method, path, body=data, headers=headers)
++        r = c.getresponse()
++        payload = r.read()
++        try:
++            parsed = json.loads(payload)
++        except ValueError:
++            parsed = payload
++        return r.status, parsed, r
++
++    def login(self, user="admin", password="admin123"):
++        status, body, resp = self.req("POST", "/api/login", {"username": user, "password": password})
++        self.assertEqual(status, 200)
++        return resp.getheader("Set-Cookie").split(";")[0], resp
++
++    def setUp(self):
++        app._failures.clear()
++
++    def test_login_cookie_flags_and_security_headers(self):
++        _, resp = self.login()
++        cookie = resp.getheader("Set-Cookie")
++        self.assertIn("HttpOnly", cookie)
++        self.assertIn("SameSite=Lax", cookie)
++        self.assertIn("default-src 'self'", resp.getheader("Content-Security-Policy"))
++        self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
++
++    def test_requires_login_and_logout_ends_only_this_session(self):
++        self.assertEqual(self.req("GET", "/api/dashboard")[0], 401)
++        a, _ = self.login(); b, _ = self.login()
++        self.assertEqual(self.req("POST", "/api/logout", cookie=a)[0], 200)
++        self.assertEqual(self.req("GET", "/api/dashboard", cookie=a)[0], 401)
++        self.assertEqual(self.req("GET", "/api/dashboard", cookie=b)[0], 200)  # other device survives
++
++    def test_bad_input_returns_json_errors_not_dropped_connections(self):
++        ck, _ = self.login()
++        s, body, _ = self.req("POST", "/api/invoices/99999/pay", {"amount": 5}, ck)
++        self.assertEqual(s, 400); self.assertIn("not found", body["error"])
++        s, body, _ = self.req("POST", "/api/invoices", {"customer_id": 99999,
++                              "items": [{"description": "x", "unit_price": 1}], "due_date": "2030-01-01"}, ck)
++        self.assertEqual(s, 400)
++        s, body, _ = self.req("POST", "/api/products", {"sku": "SKU-1001", "name": "dup"}, ck)
++        self.assertEqual(s, 409)
++        s, _, _ = self.req("POST", "/api/leads", raw="not json", cookie=ck)
++        self.assertEqual(s, 400)
++        s, body, _ = self.req("POST", "/api/leads", raw="[1,2]", cookie=ck)
++        self.assertEqual(s, 400)
++
++    def test_staff_cannot_run_automations(self):
++        ck, _ = self.login("staff", "staff123")
++        self.assertEqual(self.req("POST", "/api/automations/run", {}, ck)[0], 403)
++
++    def test_login_rate_limit(self):
++        for _ in range(app.LOGIN_MAX_FAILURES):
++            self.assertEqual(self.req("POST", "/api/login", {"username": "admin", "password": "x"})[0], 401)
++        self.assertEqual(self.req("POST", "/api/login", {"username": "admin", "password": "admin123"})[0], 429)
++
++    def test_static_files_and_traversal(self):
++        s, body, resp = self.req("GET", "/")
++        self.assertEqual(s, 200); self.assertIn(b"OpsPilot", body)
++        self.assertEqual(self.req("GET", "/static/../app.py")[0], 404)
++        self.assertEqual(self.req("GET", "/static/%2e%2e/app.py")[0], 404)
++
++    def test_hidden_rule_present_in_css(self):
++        with open(os.path.join(app.STATIC, "style.css")) as fh:
++            css = fh.read()
++        self.assertIn("[hidden]{display:none !important}", css)  # the original sign-in bug
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_opspilot.py b/tests/test_opspilot.py
+index 73e8905..59d7952 100644
+--- a/tests/test_opspilot.py
++++ b/tests/test_opspilot.py
+@@ -168,6 +168,93 @@ class OpsPilotTest(unittest.TestCase):
+             self.assertIn(key, dash)
+         self.assertGreater(dash["receivables_outstanding"], 0)
+ 
++    # regression tests ---------------------------------------------------
++    def test_second_chase_task_can_be_marked_done(self):
++        """Finishing a task must not block (or crash on) later tasks for the same invoice."""
++        services.run_automations(self.conn)
++        tid = self.conn.execute(
++            "SELECT id FROM tasks WHERE kind='invoice_chase' LIMIT 1").fetchone()["id"]
++        self.conn.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
++        services.run_automations(self.conn)            # re-opens a fresh task for that invoice
++        open_ids = [r["id"] for r in self.conn.execute(
++            "SELECT id FROM tasks WHERE kind='invoice_chase' AND status='open'")]
++        self.conn.execute("UPDATE tasks SET status='done' WHERE id=?", (open_ids[0],))  # no IntegrityError
++        # but two OPEN tasks for the same reference are still prevented
++        before = self.conn.execute("SELECT COUNT(*) c FROM tasks WHERE status='open'").fetchone()["c"]
++        services.run_automations(self.conn); services.run_automations(self.conn)
++        after = self.conn.execute("SELECT COUNT(*) c FROM tasks WHERE status='open'").fetchone()["c"]
++        self.assertEqual(after - before, 1)  # only the one just-completed invoice re-opens, once
++
++    def test_payment_validation(self):
++        with self.assertRaises(ValueError):
++            services.record_payment(self.conn, 99999, 10)           # unknown invoice
++        inv = [i for i in services.list_invoices(self.conn) if i["balance"] > 0][0]
++        with self.assertRaises(ValueError):
++            services.record_payment(self.conn, inv["id"], inv["balance"] + 1)  # overpayment
++        services.record_payment(self.conn, inv["id"], inv["balance"])
++        after = [i for i in services.list_invoices(self.conn) if i["id"] == inv["id"]][0]
++        self.assertEqual((after["balance"], after["status"]), (0, "paid"))
++
++    def test_invoice_needs_valid_customer_even_with_due_date(self):
++        with self.assertRaises(ValueError):
++            services.create_invoice(self.conn, 99999, [{"description": "x", "unit_price": 1}],
++                                    due_date=d(10))
++
++    def test_list_invoices_is_read_only(self):
++        self.conn.commit()
++        before = self.conn.total_changes
++        services.list_invoices(self.conn); services.dashboard(self.conn)
++        self.assertEqual(self.conn.total_changes, before)
++
++    def test_import_products_writes_ledger_and_rejects_bad_numbers(self):
++        csv_text = ("sku,name,stock_qty,unit_price\nNEW-1,Widget,25,9.5\n"
++                    "NEW-2,Gadget,-4,1\nNEW-3,Gizmo,1.5,1\n")
++        result = services.import_csv(self.conn, "products", csv_text)
++        self.assertEqual(result["imported"], 1)
++        self.assertEqual(len(result["errors"]), 2)
++        moves = self.conn.execute(
++            "SELECT delta FROM stock_movements sm JOIN products p ON p.id=sm.product_id "
++            "WHERE p.sku='NEW-1'").fetchall()
++        self.assertEqual([m["delta"] for m in moves], [25])
++
++    def test_imported_leads_have_last_activity(self):
++        services.import_csv(self.conn, "leads", "name,company\nZed,Zed Co\n")
++        row = self.conn.execute("SELECT last_activity FROM leads WHERE name='Zed'").fetchone()
++        self.assertIsNotNone(row["last_activity"])
++
++    def test_receiving_po_is_atomic_and_single_use(self):
++        prod = self.conn.execute("SELECT id, stock_qty FROM products LIMIT 1").fetchone()
++        po = services.create_purchase_order(
++            self.conn, None, [{"product_id": prod["id"], "qty": 5}])
++        services.receive_purchase_order(self.conn, po)
++        qty = self.conn.execute("SELECT stock_qty FROM products WHERE id=?",
++                                (prod["id"],)).fetchone()["stock_qty"]
++        self.assertEqual(qty, prod["stock_qty"] + 5)
++        with self.assertRaises(ValueError):
++            services.receive_purchase_order(self.conn, po)
++
++    def test_legacy_database_is_migrated(self):
++        import tempfile
++        path = os.path.join(tempfile.mkdtemp(), "old.db")
++        old = db.connect(path)
++        old.executescript(db.SCHEMA.replace("iterations INTEGER NOT NULL DEFAULT 120000,\n", "")
++                          .replace("CREATE UNIQUE INDEX IF NOT EXISTS ux_tasks_open\n"
++                                   "    ON tasks(kind, ref_type, ref_id) WHERE status='open';", "")
++                          .replace("created_at TEXT NOT NULL DEFAULT (datetime('now'))\n);\n-- Only",
++                                   "created_at TEXT NOT NULL DEFAULT (datetime('now')),\n"
++                                   "UNIQUE(kind, ref_type, ref_id, status)\n);\n-- Only"))
++        pw, salt = db.hash_password("secret", iterations=120_000)
++        old.execute("INSERT INTO users(username,password_hash,salt,role) VALUES('u',?,?,'admin')",
++                    (pw, salt))
++        old.commit(); old.close()
++        conn = db.init_db(path, seed=False)          # runs the migration
++        self.assertIsNotNone(services.authenticate(conn, "u", "secret"))   # legacy hash still works
++        row = conn.execute("SELECT iterations FROM users WHERE username='u'").fetchone()
++        self.assertEqual(row["iterations"], db.PBKDF2_ITERATIONS)          # ...and was upgraded
++        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='tasks'").fetchone()["sql"]
++        self.assertNotIn("UNIQUE(", sql)
++        conn.close()
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

@@ -27,10 +27,21 @@ def _parse_date(value):
 
 # ---------------------------------------------------------------- auth
 def authenticate(conn, username, password):
-    from db import verify_password
+    import db
     user = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
-    if not user or not verify_password(password, user["password_hash"], user["salt"]):
+    if not user:
+        # spend comparable time so response timing does not reveal valid usernames
+        db.hash_password(password or "")
         return None
+    if not db.verify_password(password or "", user["password_hash"], user["salt"],
+                              user["iterations"]):
+        return None
+    if user["iterations"] < db.PBKDF2_ITERATIONS:  # upgrade legacy hash on login
+        new_hash, new_salt = db.hash_password(password)
+        conn.execute("UPDATE users SET password_hash=?, salt=?, iterations=? WHERE id=?",
+                     (new_hash, new_salt, db.PBKDF2_ITERATIONS, user["id"]))
+        conn.commit()
+        user = conn.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
     return dict(user)
 
 
@@ -50,57 +61,68 @@ def invoice_paid(conn, invoice_id):
     return round(row["t"], 2)
 
 
+def _status_for(inv_status, due_date, total, paid, as_of):
+    """Derived invoice status. Draft/cancelled invoices keep their manual status."""
+    if inv_status in ("draft", "cancelled"):
+        return inv_status
+    if total - paid <= 0.005:
+        return "paid"
+    if _parse_date(due_date) < as_of:
+        return "overdue"
+    return "partial" if paid > 0 else "sent"
+
+
 def refresh_invoice_status(conn, invoice_id, as_of=None):
     as_of = as_of or today()
     inv = conn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone()
-    if not inv or inv["status"] in ("draft", "cancelled"):
-        return inv["status"] if inv else None
-    balance = invoice_total(conn, invoice_id) - invoice_paid(conn, invoice_id)
-    if balance <= 0.005:
-        status = "paid"
-    elif _parse_date(inv["due_date"]) < as_of:
-        status = "overdue"
-    elif invoice_paid(conn, invoice_id) > 0:
-        status = "partial"
-    else:
-        status = "sent"
-    conn.execute("UPDATE invoices SET status=? WHERE id=?", (status, invoice_id))
+    if not inv:
+        return None
+    status = _status_for(inv["status"], inv["due_date"], invoice_total(conn, invoice_id),
+                         invoice_paid(conn, invoice_id), as_of)
+    if status != inv["status"]:
+        conn.execute("UPDATE invoices SET status=? WHERE id=?", (status, invoice_id))
     return status
 
 
 def list_invoices(conn, as_of=None):
+    """All invoices with totals, balances and derived status in ONE query.
+
+    Read-only: derived statuses are persisted only when a payment is recorded,
+    so a GET request never writes to the database.
+    """
     as_of = as_of or today()
     result = []
     for inv in rows(conn.execute(
-        """SELECT i.*, c.name customer_name, c.email customer_email
+        """SELECT i.*, c.name customer_name, c.email customer_email,
+                  COALESCE((SELECT SUM(qty*unit_price) FROM invoice_items
+                            WHERE invoice_id=i.id),0) total,
+                  COALESCE((SELECT SUM(amount) FROM payments
+                            WHERE invoice_id=i.id),0) paid
            FROM invoices i JOIN customers c ON c.id=i.customer_id
            ORDER BY i.due_date"""
     )):
-        refresh_invoice_status(conn, inv["id"], as_of)
-        inv["total"] = invoice_total(conn, inv["id"])
-        inv["paid"] = invoice_paid(conn, inv["id"])
+        inv["total"] = round(inv["total"], 2)
+        inv["paid"] = round(inv["paid"], 2)
         inv["balance"] = round(inv["total"] - inv["paid"], 2)
+        inv["status"] = _status_for(inv["status"], inv["due_date"], inv["total"],
+                                    inv["paid"], as_of)
         inv["days_overdue"] = max(0, (as_of - _parse_date(inv["due_date"])).days) \
             if inv["balance"] > 0 else 0
-        inv["status"] = conn.execute(
-            "SELECT status FROM invoices WHERE id=?", (inv["id"],)
-        ).fetchone()["status"]
         result.append(inv)
-    conn.commit()
     return result
 
 
 def create_invoice(conn, customer_id, items, issue_date=None, due_date=None, notes=None):
     issue = _parse_date(issue_date) or today()
-    if due_date:
-        due = _parse_date(due_date)
-    else:
-        cust = conn.execute(
-            "SELECT payment_terms_days FROM customers WHERE id=?", (customer_id,)
-        ).fetchone()
-        if not cust:
-            raise ValueError("customer not found")
-        due = issue + timedelta(days=cust["payment_terms_days"])
+    cust = conn.execute(
+        "SELECT payment_terms_days FROM customers WHERE id=?", (customer_id,)
+    ).fetchone()
+    if not cust:
+        raise ValueError("customer not found")
+    if not items:
+        raise ValueError("an invoice needs at least one line item")
+    due = _parse_date(due_date) if due_date else issue + timedelta(
+        days=cust["payment_terms_days"])
     count = conn.execute("SELECT COUNT(*) c FROM invoices").fetchone()["c"]
     number = f"INV-{1001 + count}"
     while conn.execute("SELECT 1 FROM invoices WHERE number=?", (number,)).fetchone():
@@ -125,6 +147,14 @@ def create_invoice(conn, customer_id, items, issue_date=None, due_date=None, not
 def record_payment(conn, invoice_id, amount, paid_on=None, method="bank transfer"):
     if amount <= 0:
         raise ValueError("payment amount must be positive")
+    inv = conn.execute("SELECT status FROM invoices WHERE id=?", (invoice_id,)).fetchone()
+    if not inv:
+        raise ValueError("invoice not found")
+    if inv["status"] == "cancelled":
+        raise ValueError("cannot record a payment on a cancelled invoice")
+    balance = invoice_total(conn, invoice_id) - invoice_paid(conn, invoice_id)
+    if amount > balance + 0.005:
+        raise ValueError(f"payment exceeds the outstanding balance ({balance:,.2f})")
     conn.execute(
         "INSERT INTO payments(invoice_id,amount,paid_on,method) VALUES(?,?,?,?)",
         (invoice_id, float(amount), paid_on or today().isoformat(), method),
@@ -146,10 +176,10 @@ def aging_bucket(days_overdue):
     return "90+"
 
 
-def ar_aging(conn, as_of=None):
+def ar_aging(conn, as_of=None, invoices=None):
     buckets = {b: {"amount": 0.0, "count": 0}
                for b in ["current", "1-30", "31-60", "61-90", "90+"]}
-    for inv in list_invoices(conn, as_of):
+    for inv in (invoices if invoices is not None else list_invoices(conn, as_of)):
         if inv["balance"] <= 0 or inv["status"] == "cancelled":
             continue
         bucket = aging_bucket(inv["days_overdue"])
@@ -158,10 +188,10 @@ def ar_aging(conn, as_of=None):
     return buckets
 
 
-def cashflow_outlook(conn, as_of=None):
+def cashflow_outlook(conn, as_of=None, invoices=None):
     as_of = as_of or today()
     expected_7 = expected_30 = overdue_total = 0.0
-    for inv in list_invoices(conn, as_of):
+    for inv in (invoices if invoices is not None else list_invoices(conn, as_of)):
         if inv["balance"] <= 0:
             continue
         due = _parse_date(inv["due_date"])
@@ -221,6 +251,7 @@ IMPORT_SPECS = {
 }
 NUMERIC_FIELDS = {"payment_terms_days", "unit_cost", "unit_price", "stock_qty",
                   "reorder_point", "reorder_qty", "value"}
+INTEGER_FIELDS = {"payment_terms_days", "stock_qty", "reorder_point", "reorder_qty"}
 
 
 def import_csv(conn, kind, text):
@@ -251,10 +282,18 @@ def import_csv(conn, kind, text):
                 value = row.get(field, "")
                 if field in NUMERIC_FIELDS and value:
                     try:
-                        values[field] = float(value)
-                    except ValueError:
-                        problem = f"'{field}' must be a number, got '{value}'"
+                        number = float(value)
+                        if number < 0 or number != number:  # negative or NaN
+                            raise ValueError
+                        if field in INTEGER_FIELDS:
+                            if number != int(number):
+                                raise ValueError
+                            number = int(number)
+                    except (ValueError, OverflowError):
+                        kind_txt = "a whole number" if field in INTEGER_FIELDS else "a number"
+                        problem = f"'{field}' must be {kind_txt} \u2265 0, got '{value}'"
                         break
+                    values[field] = number
                 elif value:
                     values[field] = value
         if problem:
@@ -263,8 +302,15 @@ def import_csv(conn, kind, text):
         try:
             cols = ", ".join(values)
             marks = ", ".join("?" for _ in values)
-            conn.execute(f"INSERT INTO {kind}({cols}) VALUES({marks})",
-                         list(values.values()))
+            if kind == "leads":
+                cols += ", last_activity"
+                marks += ", date('now')"
+            cur = conn.execute(f"INSERT INTO {kind}({cols}) VALUES({marks})",
+                               list(values.values()))
+            if kind == "products" and values.get("stock_qty"):
+                conn.execute(  # keep the stock ledger consistent with opening stock
+                    "INSERT INTO stock_movements(product_id,delta,reason) VALUES(?,?,?)",
+                    (cur.lastrowid, values["stock_qty"], "opening stock (import)"))
             imported += 1
         except Exception as exc:  # e.g. duplicate SKU
             errors.append({"row": lineno, "error": str(exc)})
@@ -350,7 +396,7 @@ def list_products(conn):
     return products
 
 
-def adjust_stock(conn, product_id, delta, reason):
+def adjust_stock(conn, product_id, delta, reason, commit=True):
     product = conn.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
     if not product:
         raise ValueError("product not found")
@@ -360,11 +406,14 @@ def adjust_stock(conn, product_id, delta, reason):
     conn.execute("UPDATE products SET stock_qty=? WHERE id=?", (new_qty, product_id))
     conn.execute("INSERT INTO stock_movements(product_id,delta,reason) VALUES(?,?,?)",
                  (product_id, int(delta), reason))
-    conn.commit()
+    if commit:
+        conn.commit()
     return new_qty
 
 
 def create_purchase_order(conn, supplier_id, items, status="draft"):
+    if not items:
+        raise ValueError("a purchase order needs at least one item")
     count = conn.execute("SELECT COUNT(*) c FROM purchase_orders").fetchone()["c"]
     number = f"PO-{2001 + count}"
     while conn.execute("SELECT 1 FROM purchase_orders WHERE number=?", (number,)).fetchone():
@@ -381,6 +430,10 @@ def create_purchase_order(conn, supplier_id, items, status="draft"):
     for item in items:
         product = conn.execute(
             "SELECT unit_cost FROM products WHERE id=?", (item["product_id"],)).fetchone()
+        if not product:
+            raise ValueError(f"product {item['product_id']} not found")
+        if int(item["qty"]) <= 0:
+            raise ValueError("quantity must be positive")
         conn.execute(
             "INSERT INTO po_items(po_id,product_id,qty,unit_cost) VALUES(?,?,?,?)",
             (po_id, item["product_id"], int(item["qty"]),
@@ -396,8 +449,12 @@ def receive_purchase_order(conn, po_id):
         raise ValueError("purchase order not found")
     if po["status"] == "received":
         raise ValueError("purchase order already received")
+    if po["status"] == "cancelled":
+        raise ValueError("purchase order is cancelled")
     for item in rows(conn.execute("SELECT * FROM po_items WHERE po_id=?", (po_id,))):
-        adjust_stock(conn, item["product_id"], item["qty"], f"received {po['number']}")
+        # one transaction: either the whole PO is received or nothing is
+        adjust_stock(conn, item["product_id"], item["qty"], f"received {po['number']}",
+                     commit=False)
     conn.execute("UPDATE purchase_orders SET status='received' WHERE id=?", (po_id,))
     conn.commit()
     return po["number"]
@@ -427,8 +484,8 @@ def dashboard(conn, as_of=None):
         "receivables_outstanding": round(sum(i["balance"] for i in invoices
                                              if i["balance"] > 0), 2),
         "overdue_invoices": sum(1 for i in invoices if i["status"] == "overdue"),
-        "ar_aging": ar_aging(conn, as_of),
-        "cashflow": cashflow_outlook(conn, as_of),
+        "ar_aging": ar_aging(conn, as_of, invoices),
+        "cashflow": cashflow_outlook(conn, as_of, invoices),
         "pipeline": lead_stats(conn),
         "overdue_follow_ups": sum(1 for l in leads if l["follow_up_overdue"]),
         "low_stock_count": sum(1 for p in products if p["low_stock"]),

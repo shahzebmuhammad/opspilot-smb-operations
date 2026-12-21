@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
     salt TEXT NOT NULL,
+    iterations INTEGER NOT NULL DEFAULT 120000,
     role TEXT NOT NULL DEFAULT 'staff' CHECK (role IN ('admin','staff')),
     display_name TEXT
 );
@@ -130,9 +131,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     ref_type TEXT, ref_id INTEGER,
     due_date TEXT,
     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','done')),
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE(kind, ref_type, ref_id, status)
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+-- Only one OPEN task per (kind, ref): finished tasks must not block new ones
+-- and several finished tasks for the same reference may coexist.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_tasks_open
+    ON tasks(kind, ref_type, ref_id) WHERE status='open';
 CREATE TABLE IF NOT EXISTS automation_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     rule TEXT NOT NULL, action TEXT NOT NULL,
@@ -142,26 +146,67 @@ CREATE TABLE IF NOT EXISTS automation_log (
 
 
 def connect(path=None):
-    conn = sqlite3.connect(path or DB_PATH)
+    conn = sqlite3.connect(path or DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
-def hash_password(password, salt=None):
+PBKDF2_ITERATIONS = int(os.environ.get("OPSPILOT_PBKDF2_ITERATIONS", "600000"))
+
+
+def hash_password(password, salt=None, iterations=None):
     salt = salt or secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 120_000)
+    iterations = iterations or PBKDF2_ITERATIONS
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), iterations)
     return digest.hex(), salt
 
 
-def verify_password(password, password_hash, salt):
-    candidate, _ = hash_password(password, salt)
+def verify_password(password, password_hash, salt, iterations=120_000):
+    candidate, _ = hash_password(password, salt, iterations)
     return secrets.compare_digest(candidate, password_hash)
+
+
+def _migrate(conn):
+    """Bring databases created by older versions up to the current schema."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+    if "iterations" not in cols:  # legacy hashes used 120k iterations
+        conn.execute("ALTER TABLE users ADD COLUMN iterations INTEGER NOT NULL DEFAULT 120000")
+    # tasks used UNIQUE(kind, ref_type, ref_id, status), which crashed when a second
+    # task for the same reference was marked done. Rebuild without it.
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='tasks'").fetchone()
+    if sql and "UNIQUE(" in sql["sql"]:
+        conn.executescript("""
+            ALTER TABLE tasks RENAME TO tasks_old;
+            CREATE TABLE tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'general',
+                ref_type TEXT, ref_id INTEGER,
+                due_date TEXT,
+                status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','done')),
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            INSERT INTO tasks(id,title,kind,ref_type,ref_id,due_date,status,created_at)
+                SELECT id,title,kind,ref_type,ref_id,due_date,status,created_at FROM tasks_old;
+            DROP TABLE tasks_old;
+            CREATE UNIQUE INDEX IF NOT EXISTS ux_tasks_open
+                ON tasks(kind, ref_type, ref_id) WHERE status='open';
+        """)
+    conn.commit()
 
 
 def init_db(path=None, seed=True):
     conn = connect(path)
+    # executescript on an old DB would fail on the new index before _migrate runs
+    has_tasks = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='tasks'").fetchone()
+    if has_tasks:
+        _migrate(conn)
     conn.executescript(SCHEMA)
+    _migrate(conn)
+    if (path or DB_PATH) != ":memory:":
+        conn.execute("PRAGMA journal_mode = WAL")
     conn.commit()
     if seed and conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"] == 0:
         seed_demo(conn)
@@ -174,14 +219,18 @@ def _d(offset_days):
 
 def seed_demo(conn):
     """Realistic demo data: a Dubai trading company (fictional)."""
+    # Override the well-known demo passwords for anything that is not a local demo.
     for username, password, role, name in [
-        ("admin", "admin123", "admin", "Muhammad Shahzeb Malik"),
-        ("staff", "staff123", "staff", "Operations Staff"),
+        ("admin", os.environ.get("OPSPILOT_ADMIN_PASSWORD", "admin123"), "admin",
+         "Muhammad Shahzeb Malik"),
+        ("staff", os.environ.get("OPSPILOT_STAFF_PASSWORD", "staff123"), "staff",
+         "Operations Staff"),
     ]:
         pw_hash, salt = hash_password(password)
         conn.execute(
-            "INSERT INTO users(username,password_hash,salt,role,display_name) VALUES(?,?,?,?,?)",
-            (username, pw_hash, salt, role, name),
+            "INSERT INTO users(username,password_hash,salt,iterations,role,display_name) "
+            "VALUES(?,?,?,?,?,?)",
+            (username, pw_hash, salt, PBKDF2_ITERATIONS, role, name),
         )
 
     customers = [

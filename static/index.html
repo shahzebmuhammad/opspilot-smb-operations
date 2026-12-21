@@ -3,45 +3,70 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>OpsPilot — SMB Operations Platform</title>
+<meta name="description" content="OpsPilot — invoicing, CRM, inventory and automation in one place.">
+<title>OpsPilot — 5 problems. 1 system.</title>
+<link rel="icon" href="data:,">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@600;700;800&family=Manrope:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<div id="login" class="login-wrap">
-  <form id="login-form" class="card login-card">
-    <h1>🛩️ OpsPilot</h1>
-    <p class="muted">SMB Operations Platform — invoicing, CRM, inventory &amp; automation in one place.</p>
-    <label>Username <input name="username" value="admin" required></label>
-    <label>Password <input name="password" type="password" value="admin123" required></label>
-    <button type="submit">Sign in</button>
-    <p class="muted small">Demo: <code>admin / admin123</code> · <code>staff / staff123</code></p>
-    <p id="login-error" class="error"></p>
+
+<!-- ============ Sign in ============ -->
+<div id="login" class="login-wrap" hidden>
+  <div class="login-hero">
+    <p class="kicker">SMB operations platform</p>
+    <h1>5 problems.<br><span class="accent">1 system.</span></h1>
+    <p class="sub">Invoicing &amp; receivables, CRM pipeline, inventory, automations and a live dashboard — one source of truth for your business.</p>
+    <ul class="trust">
+      <li>One-time payment</li>
+      <li>Your data stays yours</li>
+      <li>No spreadsheets to chase</li>
+    </ul>
+  </div>
+  <form id="login-form" class="card login-card" data-form="login" autocomplete="on">
+    <div class="brand"><span class="mark" aria-hidden="true"></span>OpsPilot</div>
+    <h2>Sign in</h2>
+    <p class="muted small">Welcome back. Pick up where your operations left off.</p>
+    <label class="field">Username <input name="username" value="admin" autocomplete="username" required></label>
+    <label class="field">Password <input name="password" type="password" value="admin123" autocomplete="current-password" required></label>
+    <p id="login-error" class="error" role="alert"></p>
+    <button type="submit" class="btn btn-primary">Sign in</button>
+    <div class="demo-creds">
+      <span class="muted small">Demo accounts:</span>
+      <button type="button" class="chip" data-action="demo" data-user="admin" data-pass="admin123">admin</button>
+      <button type="button" class="chip" data-action="demo" data-user="staff" data-pass="staff123">staff</button>
+    </div>
   </form>
 </div>
 
+<!-- ============ App ============ -->
 <div id="app" hidden>
-  <header>
-    <div class="brand">🛩️ OpsPilot</div>
-    <nav id="tabs">
-      <button data-tab="dashboard" class="active">Dashboard</button>
-      <button data-tab="invoices">Invoices &amp; Receivables</button>
-      <button data-tab="crm">CRM Pipeline</button>
-      <button data-tab="inventory">Inventory</button>
-      <button data-tab="data">Import / Export</button>
-      <button data-tab="automation">Automation &amp; Tasks</button>
+  <header class="site">
+    <a class="brand" href="#dashboard" aria-label="OpsPilot dashboard"><span class="mark" aria-hidden="true"></span>OpsPilot</a>
+    <nav id="tabs" aria-label="Sections">
+      <a href="#dashboard" data-tab="dashboard">Dashboard</a>
+      <a href="#invoices" data-tab="invoices">Invoices</a>
+      <a href="#crm" data-tab="crm">CRM</a>
+      <a href="#inventory" data-tab="inventory">Inventory</a>
+      <a href="#data" data-tab="data">Import / Export</a>
+      <a href="#automation" data-tab="automation">Automation</a>
     </nav>
-    <div class="userbox"><span id="who"></span> <button id="logout">Log out</button></div>
+    <div class="userbox">
+      <div class="who"><span id="who-name"></span><small id="who-role"></small></div>
+      <button class="btn btn-ghost btn-small" data-action="logout">Log out</button>
+    </div>
   </header>
-  <main>
-    <section id="tab-dashboard"></section>
-    <section id="tab-invoices" hidden></section>
-    <section id="tab-crm" hidden></section>
-    <section id="tab-inventory" hidden></section>
-    <section id="tab-data" hidden></section>
-    <section id="tab-automation" hidden></section>
-  </main>
-  <footer>OpsPilot · built by Muhammad Shahzeb Malik, Dubai, UAE · Claris FileMaker / ERP / CRM / AI automation</footer>
+  <main id="view" tabindex="-1"></main>
+  <footer class="site"><div>
+    <span><b>OpsPilot</b> · built by Muhammad Shahzeb Malik, Dubai, UAE</span>
+    <span>Claris FileMaker · ERP · CRM · AI automation</span>
+  </div></footer>
 </div>
+
+<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+<div id="toasts" aria-live="polite"></div>
 <script src="/static/app.js"></script>
 </body>
 </html>

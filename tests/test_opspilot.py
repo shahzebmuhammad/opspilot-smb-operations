@@ -168,6 +168,93 @@ class OpsPilotTest(unittest.TestCase):
             self.assertIn(key, dash)
         self.assertGreater(dash["receivables_outstanding"], 0)
 
+    # regression tests ---------------------------------------------------
+    def test_second_chase_task_can_be_marked_done(self):
+        """Finishing a task must not block (or crash on) later tasks for the same invoice."""
+        services.run_automations(self.conn)
+        tid = self.conn.execute(
+            "SELECT id FROM tasks WHERE kind='invoice_chase' LIMIT 1").fetchone()["id"]
+        self.conn.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
+        services.run_automations(self.conn)            # re-opens a fresh task for that invoice
+        open_ids = [r["id"] for r in self.conn.execute(
+            "SELECT id FROM tasks WHERE kind='invoice_chase' AND status='open'")]
+        self.conn.execute("UPDATE tasks SET status='done' WHERE id=?", (open_ids[0],))  # no IntegrityError
+        # but two OPEN tasks for the same reference are still prevented
+        before = self.conn.execute("SELECT COUNT(*) c FROM tasks WHERE status='open'").fetchone()["c"]
+        services.run_automations(self.conn); services.run_automations(self.conn)
+        after = self.conn.execute("SELECT COUNT(*) c FROM tasks WHERE status='open'").fetchone()["c"]
+        self.assertEqual(after - before, 1)  # only the one just-completed invoice re-opens, once
+
+    def test_payment_validation(self):
+        with self.assertRaises(ValueError):
+            services.record_payment(self.conn, 99999, 10)           # unknown invoice
+        inv = [i for i in services.list_invoices(self.conn) if i["balance"] > 0][0]
+        with self.assertRaises(ValueError):
+            services.record_payment(self.conn, inv["id"], inv["balance"] + 1)  # overpayment
+        services.record_payment(self.conn, inv["id"], inv["balance"])
+        after = [i for i in services.list_invoices(self.conn) if i["id"] == inv["id"]][0]
+        self.assertEqual((after["balance"], after["status"]), (0, "paid"))
+
+    def test_invoice_needs_valid_customer_even_with_due_date(self):
+        with self.assertRaises(ValueError):
+            services.create_invoice(self.conn, 99999, [{"description": "x", "unit_price": 1}],
+                                    due_date=d(10))
+
+    def test_list_invoices_is_read_only(self):
+        self.conn.commit()
+        before = self.conn.total_changes
+        services.list_invoices(self.conn); services.dashboard(self.conn)
+        self.assertEqual(self.conn.total_changes, before)
+
+    def test_import_products_writes_ledger_and_rejects_bad_numbers(self):
+        csv_text = ("sku,name,stock_qty,unit_price\nNEW-1,Widget,25,9.5\n"
+                    "NEW-2,Gadget,-4,1\nNEW-3,Gizmo,1.5,1\n")
+        result = services.import_csv(self.conn, "products", csv_text)
+        self.assertEqual(result["imported"], 1)
+        self.assertEqual(len(result["errors"]), 2)
+        moves = self.conn.execute(
+            "SELECT delta FROM stock_movements sm JOIN products p ON p.id=sm.product_id "
+            "WHERE p.sku='NEW-1'").fetchall()
+        self.assertEqual([m["delta"] for m in moves], [25])
+
+    def test_imported_leads_have_last_activity(self):
+        services.import_csv(self.conn, "leads", "name,company\nZed,Zed Co\n")
+        row = self.conn.execute("SELECT last_activity FROM leads WHERE name='Zed'").fetchone()
+        self.assertIsNotNone(row["last_activity"])
+
+    def test_receiving_po_is_atomic_and_single_use(self):
+        prod = self.conn.execute("SELECT id, stock_qty FROM products LIMIT 1").fetchone()
+        po = services.create_purchase_order(
+            self.conn, None, [{"product_id": prod["id"], "qty": 5}])
+        services.receive_purchase_order(self.conn, po)
+        qty = self.conn.execute("SELECT stock_qty FROM products WHERE id=?",
+                                (prod["id"],)).fetchone()["stock_qty"]
+        self.assertEqual(qty, prod["stock_qty"] + 5)
+        with self.assertRaises(ValueError):
+            services.receive_purchase_order(self.conn, po)
+
+    def test_legacy_database_is_migrated(self):
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(), "old.db")
+        old = db.connect(path)
+        old.executescript(db.SCHEMA.replace("iterations INTEGER NOT NULL DEFAULT 120000,\n", "")
+                          .replace("CREATE UNIQUE INDEX IF NOT EXISTS ux_tasks_open\n"
+                                   "    ON tasks(kind, ref_type, ref_id) WHERE status='open';", "")
+                          .replace("created_at TEXT NOT NULL DEFAULT (datetime('now'))\n);\n-- Only",
+                                   "created_at TEXT NOT NULL DEFAULT (datetime('now')),\n"
+                                   "UNIQUE(kind, ref_type, ref_id, status)\n);\n-- Only"))
+        pw, salt = db.hash_password("secret", iterations=120_000)
+        old.execute("INSERT INTO users(username,password_hash,salt,role) VALUES('u',?,?,'admin')",
+                    (pw, salt))
+        old.commit(); old.close()
+        conn = db.init_db(path, seed=False)          # runs the migration
+        self.assertIsNotNone(services.authenticate(conn, "u", "secret"))   # legacy hash still works
+        row = conn.execute("SELECT iterations FROM users WHERE username='u'").fetchone()
+        self.assertEqual(row["iterations"], db.PBKDF2_ITERATIONS)          # ...and was upgraded
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='tasks'").fetchone()["sql"]
+        self.assertNotIn("UNIQUE(", sql)
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
