@@ -24,6 +24,7 @@ th{color:var(--muted);font-weight:600}
 button.primary{background:var(--teal);color:#fff;border:0;border-radius:8px;padding:.5rem 1rem;cursor:pointer;font-weight:600}
 button.small{padding:.2rem .6rem;font-size:.82rem;border-radius:6px;border:1px solid #cbd5e1;background:#fff;cursor:pointer}
 .muted{color:var(--muted)}.small{font-size:.85rem}.error{color:var(--bad)}
+[hidden]{display:none !important}
 .login-wrap{display:grid;place-items:center;min-height:100vh}
 .login-card{width:min(380px,92vw)}
 .login-card label{display:block;margin:.7rem 0}
